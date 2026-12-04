@@ -1,6 +1,6 @@
 # 原生 DSH 插件能力优化包（dsh-native-pack）
 
-[![npm](https://img.shields.io/badge/npm-not%20published-lightgrey)](#安装)
+[![test](https://github.com/monta-6969/dsh-native-pack/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/monta-6969/dsh-native-pack/actions/workflows/test.yml)
 [![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.3%20%E2%80%A6%200.2.2--rc.5-blue)](#兼容性)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
