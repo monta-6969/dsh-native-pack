@@ -1,0 +1,68 @@
+{
+  "name": "dsh-native-pack",
+  "version": "1.0.0",
+  "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与自动压缩、把对话续接到另一个模式、空消息守卫。四个日常体验优化合成一个包。",
+  "type": "module",
+  "license": "MIT",
+  "author": "monta-6969",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/monta-6969/dsh-native-pack.git"
+  },
+  "homepage": "https://github.com/monta-6969/dsh-native-pack#readme",
+  "bugs": {
+    "url": "https://github.com/monta-6969/dsh-native-pack/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "session-export",
+    "context-compaction",
+    "session-preset-transfer",
+    "empty-message"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.3 <=0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./auto-compact.js": "./src/compact/auto-compact.js",
+    "./export.js": "./src/export.js",
+    "./transfer.js": "./src/transfer.js",
+    "./guard.js": "./src/guard.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "files": [
+    "src",
+    "locale",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "icon.svg",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}
