@@ -24,5 +24,7 @@ jobs:
           node-version: ${{ matrix.node }}
       # The suite is dependency-free on purpose: it imports the plugin's own
       # modules and node: builtins only, so there is nothing to install here.
+      # Unquoted on purpose: bash expands the glob, whereas Node 20 does not
+      # expand a quoted `test/*.test.mjs` pattern itself (22+ does).
       - name: Run the test suite
-        run: node --test "test/*.test.mjs"
+        run: node --test test/*.test.mjs
