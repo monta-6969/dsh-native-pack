@@ -30,6 +30,17 @@
 
 自动触发在轮末判定、`agent/status` 变为 `idle` 时用 `prepend` 执行，因此 goal 继续时压缩抢在下一轮之前。同一压力值只试一次，失败要再涨 5% 才重试；bili 接管时自动停手。
 
+## 发送方式与排队压缩
+
+「插话 / 排队」写的是 DSH 自己的 `ui-conversation` 设置字段 `busyEnter`（设置 → 通用 → Enter 行为），插件只负责把它摆到发送按钮右下方：
+
+- 开关是 `conversation.input.right` 里的 portal，`fixed` 定位，按官方发送按钮的实时几何摆放（`[data-composer-card]` 里最后一个 `button[class*="primary"]`，每 240 ms 量一次）。
+- 悬停 180 ms 展开人字形两档（绕左中点 ±9° 旋转）。「还在里面」按量出来的真实矩形判定：按钮、扇形、两档按钮旋转后的矩形的并集，再外扩 12 px；离开 50 ms 收起。安全区是连续的，所以往里走不会误判。
+- 用户从未在这个字段上表过态而当前是排队时，首次加载补写 `steer`，之后不再干预。
+- 排队模式下 `/compact` 由 `ctx.commandUi.decorate` 接管「裸回车 / 菜单选中」两条路径，转成 `POST /api/coding-next/compact/queue`；带参数的 `/compact x` 不走装饰器。Host 在 `agent/status` 变 `idle` 时 `prepend` 执行，会话空闲时直接开跑。
+- 排队期间 `conversation.input.dock` 显示提示条，4 秒轮询一次 `state`，可取消。
+- 队列是 Host 进程内存里的模块级 Map；到点被别的驱动抢走空闲会重排，最多三次。
+
 ## 跨模式续接
 
 「转换对话模式」出现在两个会话「…」菜单里，子菜单列出全部模式。点一个：
