@@ -1,6 +1,6 @@
 # 原生 DSH 插件能力优化包
 #
-# 四个日常体验优化合成一个 bundle，每项能力仍然各自一行，可在插件页单独看状态：
+# 五个日常体验优化合成一个 bundle，每项能力可在插件页单独看状态：
 #
 #   auto-compact         轮末判定上下文占用，真正空闲时替用户敲一次官方 /compact；
 #                        阈值按对话预设分开（边车文件 dsh-native-pack.prefs.json）。
@@ -9,7 +9,8 @@
 #   compact-control      面板 Host 半边（三条 /api/coding-next/compact/* 路由）+
 #                        压缩计次投影。**必须**用裸包名：dsh-client-modules 只把
 #                        loader 行名等于包名的条目当成浏览器半边的来源，而且全包
-#                        只能有一行裸名。
+#                        只能有一行裸名。子代理模型清单是纯浏览器侧能力，就跟着
+#                        这一行的 src/client.js 走，不单独占一行。
 #   session-path-export  会话导出为目录并复制路径。
 #   session-preset-transfer
 #                        把一个对话原样续接到另一个模式（新会话）。
