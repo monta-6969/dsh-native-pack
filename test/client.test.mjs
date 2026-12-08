@@ -237,10 +237,18 @@ const module = factory((name) => {
     }
   }
   if (name === '@deepseek-ai/dsh-client-store') {
+    // 与真实 store 同一面：getSnapshot / set / update / subscribe（子代理模型那一节靠 set 换整个目录）。
     return {
       createSnapshotStore(initial) {
-        const state = { ...initial }
-        return { getSnapshot: () => state, update(fn) { fn(state) } }
+        let state = { ...initial }
+        const listeners = new Set()
+        const emit = () => { for (const listener of [...listeners]) listener() }
+        return {
+          getSnapshot: () => state,
+          set(next) { state = typeof next === 'function' ? next(state) : next; emit() },
+          update(fn) { fn(state); emit() },
+          subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+        }
       },
     }
   }

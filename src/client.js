@@ -2043,10 +2043,440 @@ window.__ModuleLoader__.load({
       }
       }
 
+    // ── 子代理模型：目录页脚「子代理模型」清单 + 子会话头部的模型标签
+    //
+    // 为什么需要它：官方子代理目录（ui-subagent）每一行只画「描述 / 名字 / 模式 /
+    // 活动状态 / token / 时长」，从不画模型；子代理身份投影（dsh-subagent 的 `subagent`
+    // key）在折叠 `subagent/descriptor` 时又只保留 mode 与 label，
+    // `agentProvider / agentModel / agentReasoningEffort` 当场丢掉——目录行自己的投影里
+    // 根本没有模型可画。
+    //
+    // 但模型其实一直在日志里：每个子会话自己的 `request/header` 记着每一次请求实际
+    // 用的路由，官方 `modelSelection` 投影把它折成 `{ lastUsed, next }`；目录菜单打开时
+    // 官方 `prepareCatalog` 会对每个直接子会话调 `refreshProjections`，读的是**完整**
+    // 投影集（不是摘要键），所以 `modelSelection` 已经躺在浏览器的
+    // `projectionsBySession[childId].values` 里，只是没人把它画出来。
+    //
+    // 这里只做「画出来」这一件事：不加 Host 半边、不写新投影、不改官方行。
+    //   1. 目录菜单底部的官方页脚槽位（…subagent.footer）里按目录顺序列出
+    //      「子代理 → 模型 · 推理强度」；官方树已经展开过的下级也一并列出；
+    //   2. 当前打开的会话本身是子代理时，头部补一枚模型标签——官方对「有地址的
+    //      子代理会话」刻意不提供 /model 与输入框选择器，于是看子代理对话时
+    //      哪儿都看不到它在用哪个模型。
+    function installSubagentModelsUi(require) {
+
+      const React = require('react')
+      const h = React.createElement
+      const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store')
+
+      /** Locale namespace owned by this feature. */
+      const NS = 'subagent-models'
+      /** Official footer slot below the root Session's subagent tree. */
+      const FOOTER_SLOT = 'conversation.session.header.actions.subagent.footer'
+      /** Title-adjacent header actions; the official catalog trigger sits at order 10. */
+      const HEADER_SLOT = 'conversation.session.header.actions'
+      /** Right after the subagent catalog trigger (10), before background jobs (20). */
+      const HEADER_ORDER = 12
+
+      const zh = {
+        title: '子代理模型',
+        count: '{agents} 个子代理',
+        summaryOne: '{agents} 个子代理 · 同一种模型',
+        summary: '{agents} 个子代理 · {models} 种模型',
+        currentTitle: '这个子代理最近一次请求使用的模型：{route}',
+        currentPendingTitle: '这个子代理还没有发过请求，将使用：{route}',
+        plannedRoute: '将使用 {route}',
+        noRequest: '尚未发起请求',
+        loading: '读取中…',
+        unread: '未读取',
+        failed: '读取失败',
+        external: '外部执行',
+      }
+
+      const en = {
+        title: 'Subagent models',
+        count: '{agents} subagents',
+        summaryOne: '{agents} subagents · one model',
+        summary: '{agents} subagents · {models} models',
+        currentTitle: "Model used by this subagent's latest request: {route}",
+        currentPendingTitle: 'This subagent has not made a request yet; it will use: {route}',
+        plannedRoute: 'Will use {route}',
+        noRequest: 'No request yet',
+        loading: 'Loading…',
+        unread: 'Not loaded',
+        failed: 'Read failed',
+        external: 'External run',
+      }
+
+      /** Display names from the Host's model catalog; empty until loaded, raw ids always work. */
+      const EMPTY_NAMES = { status: 'idle', models: {}, providers: {} }
+
+      /** 14px chip glyph in the section header, drawn inline so no Client package is imported. */
+      const ICON = h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('rect', { x: 4, y: 4, width: 8, height: 8, rx: 1.5, stroke: 'currentColor', strokeWidth: 1.3 }),
+        h('path', {
+          d: 'M6 1.5v2.5M10 1.5v2.5M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5',
+          stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round',
+        }))
+
+      /** Styles copied from the official catalog's metrics/rows, under this feature's prefix. */
+      const MODELS_CSS = `
+  .dnm-models{box-sizing:border-box;min-width:0;margin-top:4px;padding:6px 7px 4px;color:var(--dsw-alias-label-primary);font-size:12px;line-height:17px}
+  .dnm-head{display:flex;align-items:center;gap:7px;margin:0 0 2px;padding:0}
+  .dnm-lead{display:grid;flex:none;place-items:center;width:14px;height:24px;color:var(--dsw-alias-label-tertiary)}
+  .dnm-title{flex:none;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500;line-height:24px}
+  .dnm-summary{margin-inline-start:4px;flex:1 1 auto;min-width:0;padding-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dnm-list{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+  .dnm-row{box-sizing:border-box;display:flex;align-items:center;gap:7px;min-height:26px;padding:3px 6px 3px 9px;border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-primary)}
+  @media (hover:hover){.dnm-row:hover{background:var(--dsw-alias-interactive-bg-hover)}}
+  .dnm-dot{display:inline-flex;flex:none;align-items:center;justify-content:center;width:14px;height:17px}
+  .dnm-dot::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-idle-primary)}
+  .dnm-dot[data-running=true]::before{background:var(--dsw-alias-brand-primary)}
+  .dnm-dot[data-external=true]::before{background:0 0;border:1px dashed var(--dsw-alias-state-idle-primary)}
+  .dnm-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .dnm-model{flex:none;max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:15px;font-variant-numeric:tabular-nums;text-align:right}
+  .dnm-model[data-dim=true]{color:var(--dsw-alias-label-tertiary)}
+  .dnm-current{display:inline-flex;align-items:center;box-sizing:border-box;max-width:220px;height:20px;padding:0 8px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+`
+
+      function routeKey(selection) {
+        return `${selection.provider}\u0000${selection.model}`
+      }
+
+      /** Flatten the Host catalog into O(1) lookups keyed by provider + model. */
+      function indexCatalog(catalog) {
+        const models = {}
+        const providers = {}
+        for (const group of catalog?.groups ?? []) {
+          providers[group.id] = group.name
+          for (const model of group.models ?? []) {
+            const efforts = {}
+            for (const effort of model.reasoning?.efforts ?? []) efforts[effort.id] = effort.name
+            models[routeKey({ provider: group.id, model: model.id })] = { name: model.name, efforts }
+          }
+        }
+        return { status: 'ready', models, providers }
+      }
+
+      /**
+       * One selection's display text: catalog name (or raw id), the provider only when the
+       * same model id lives under several providers in this list (the official routeLabel
+       * rule), then the reasoning effort.
+       */
+      function modelLabel(selection, names, showProvider) {
+        const entry = names?.models?.[routeKey(selection)]
+        const modelText = entry?.name ?? selection.model
+        const effort = selection.reasoningEffort
+        const effortText = effort === undefined ? '' : ` · ${entry?.efforts?.[effort] ?? effort}`
+        if (!showProvider) return `${modelText}${effortText}`
+        const provider = names?.providers?.[selection.provider] ?? selection.provider
+        return `${provider}/${modelText}${effortText}`
+      }
+
+      /**
+       * Walk every catalog level the official tree has already read, starting from the root,
+       * and collect one row per descendant in catalog order. Deeper levels appear only once
+       * the official tree has expanded them (its own `prepareCatalog` read them), so this
+       * never reaches beyond what the browser already holds.
+       */
+      function collectRows(rootId, projections, byId, statuses) {
+        const rows = []
+        const seen = new Set()
+        const visit = (parentId, depth) => {
+          for (const entry of projections?.[parentId]?.values?.subagentCatalog ?? []) {
+            if (seen.has(entry.id)) continue
+            seen.add(entry.id)
+            const child = projections?.[entry.id]
+            const running = (statuses?.get?.(entry.id)?.running ?? byId?.[entry.id]?.running) === true
+            // The full read wins; a list row's summary values are the same projection folded
+            // for sessions whose detail was never attached, so they cover the rest.
+            const selection = child?.values?.modelSelection
+              ?? byId?.[entry.id]?.projectionValues?.modelSelection ?? null
+            rows.push({
+              id: entry.id,
+              depth,
+              entry,
+              running,
+              // `next` is what the next request will use: the pending choice, else lastUsed.
+              lastUsed: selection?.lastUsed ?? null,
+              next: selection?.next ?? null,
+              state: entry.mode === 'external' ? 'external' : child?.state ?? 'idle',
+            })
+            if (entry.mode !== 'external') visit(entry.id, depth + 1)
+          }
+        }
+        visit(rootId, 0)
+        return rows
+      }
+
+      /** The route a row shows: what it actually ran, or the one it is waiting to run. */
+      function routeOf(row) {
+        return row.lastUsed ?? row.next
+      }
+
+      /** A known route that no request has consumed yet. */
+      function isPlanned(row) {
+        return row.lastUsed === null && row.next !== null
+      }
+
+      /** Model text for one row by its read state; a planned route is dimmed like an unknown one. */
+      function modelText(row, names, ambiguous, t) {
+        if (row.state === 'external') return t('external')
+        const route = routeOf(row)
+        if (route !== null) return modelLabel(route, names, ambiguous.has(route.model))
+        if (row.state === 'ready') return t('noRequest')
+        if (row.state === 'loading') return t('loading')
+        if (row.state === 'error' || row.state === 'migration-required') return t('failed')
+        return t('unread')
+      }
+
+      /**
+       * The footer section: every loaded descendant with the model its latest request used.
+       * Direct children whose projections are still unread get one refresh (the official
+       * menu open does the same; `refreshProjections` dedupes in-flight reads).
+       */
+      function SubagentModelsSection(props) {
+        const { sessionId, t } = props
+        const useSessions = typeof props.useSessions === 'function' ? props.useSessions : () => undefined
+        const useSessionStatus = typeof props.useSessionStatus === 'function' ? props.useSessionStatus : undefined
+        const useModelNames = typeof props.useModelNames === 'function' ? props.useModelNames : () => EMPTY_NAMES
+        const projections = useSessions((state) => state?.projectionsBySession) ?? {}
+        const byId = useSessions((state) => state?.byId) ?? {}
+        const statuses = useSessionStatus === undefined ? undefined : useSessionStatus((value) => value)
+        const names = useModelNames((state) => state) ?? EMPTY_NAMES
+        const rows = React.useMemo(
+          () => collectRows(sessionId, projections, byId, statuses),
+          [sessionId, projections, byId, statuses],
+        )
+
+        // Direct children not read yet: ask once. The key is the id list, so a row that
+        // flips to loading does not retrigger, and a newly listed child does.
+        const idleKey = rows
+          .filter((row) => row.depth === 0 && row.state === 'idle')
+          .map((row) => row.id)
+          .join('\n')
+        const refreshChild = typeof props.refreshChild === 'function' ? props.refreshChild : undefined
+        const loadNames = typeof props.loadNames === 'function' ? props.loadNames : undefined
+        React.useEffect(() => {
+          loadNames?.()
+          if (refreshChild === undefined || idleKey === '') return
+          for (const id of idleKey.split('\n')) refreshChild(id)
+        }, [idleKey])
+
+        if (rows.length === 0) return null
+
+        // The same model id under several providers is ambiguous on screen; those rows
+        // keep their provider prefix. A planned route counts here too: it is what the row reads.
+        const providersByModel = new Map()
+        const routes = new Set()
+        for (const row of rows) {
+          const route = routeOf(row)
+          if (route === null) continue
+          routes.add(`${route.provider}/${route.model}`)
+          const set = providersByModel.get(route.model) ?? new Set()
+          set.add(route.provider)
+          providersByModel.set(route.model, set)
+        }
+        const ambiguous = new Set(
+          [...providersByModel].filter(([, providers]) => providers.size > 1).map(([model]) => model),
+        )
+        const summary = routes.size === 0
+          ? t('count', { agents: rows.length })
+          : routes.size === 1
+            ? t('summaryOne', { agents: rows.length })
+            : t('summary', { agents: rows.length, models: routes.size })
+
+        // Only rendered with rows, so it always sits below the official tree.
+        return h('section', {
+          className: 'dnm-models',
+          'aria-label': t('title'),
+          'data-subagent-models': '',
+        },
+          h('style', { key: 'style' }, MODELS_CSS),
+          h('h3', { className: 'dnm-head' },
+            h('span', { className: 'dnm-lead' }, ICON),
+            h('span', { className: 'dnm-title' }, t('title')),
+            h('span', { className: 'dnm-summary' }, summary)),
+          h('ul', { className: 'dnm-list' }, rows.map((row) => {
+            const name = row.entry.name ?? row.entry.label ?? row.entry.id
+            const text = modelText(row, names, ambiguous, t)
+            const shown = routeOf(row)
+            const routeText = shown === null
+              ? ''
+              : isPlanned(row)
+                ? t('plannedRoute', { route: `${shown.provider}/${shown.model}` })
+                : `${shown.provider}/${shown.model}`
+            const title = row.entry.label !== undefined && row.entry.label !== name
+              ? `${row.entry.label}${routeText === '' ? '' : ` — ${routeText}`}`
+              : routeText
+            return h('li', {
+              key: row.id,
+              className: 'dnm-row',
+              'data-depth': row.depth,
+              'data-state': row.state,
+              'data-child': row.id,
+              style: { paddingLeft: `${9 + row.depth * 16}px` },
+              title: title === '' ? undefined : title,
+            },
+              h('span', {
+                className: 'dnm-dot',
+                'data-running': row.running ? 'true' : undefined,
+                'data-external': row.state === 'external' ? 'true' : undefined,
+                'aria-hidden': 'true',
+              }),
+              h('span', { className: 'dnm-name' }, name),
+              h('span', {
+                className: 'dnm-model',
+                // Dim means "not what it actually ran": unknown, or planned and not yet used.
+                'data-dim': row.lastUsed === null ? 'true' : undefined,
+              }, text))
+          })))
+      }
+
+      /**
+       * The header pill: the model of the subagent whose conversation is open. Root
+       * sessions render nothing (their composer already carries the model selector).
+       */
+      function CurrentSubagentModel(props) {
+        const { sessionId, t } = props
+        const useSession = typeof props.useSession === 'function' ? props.useSession : () => null
+        const useSessions = typeof props.useSessions === 'function' ? props.useSessions : () => undefined
+        const useProjection = typeof props.useProjection === 'function' ? props.useProjection : () => undefined
+        const useModelNames = typeof props.useModelNames === 'function' ? props.useModelNames : () => EMPTY_NAMES
+        const identity = useSession((session) => session?.subagent ?? null)
+        const listed = useSessions((state) => state?.byId?.[sessionId]?.origin === 'subagent') === true
+        const selection = useProjection('modelSelection')
+        const names = useModelNames((state) => state) ?? EMPTY_NAMES
+        const loadNames = typeof props.loadNames === 'function' ? props.loadNames : undefined
+        React.useEffect(() => { loadNames?.() }, [])
+        if (identity === null && !listed) return null
+        const used = selection?.lastUsed ?? null
+        const shown = used ?? selection?.next ?? null
+        if (shown === null) return null
+        const route = `${shown.provider}/${shown.model}`
+        // The style sheet is a sibling, not a child: text inside the pill must be only the model.
+        return h(React.Fragment, null,
+          h('style', { key: 'style' }, MODELS_CSS),
+          h('span', {
+            key: 'pill',
+            className: 'dnm-current',
+            title: t(used === null ? 'currentPendingTitle' : 'currentTitle', { route }),
+            'data-provider': shown.provider,
+            'data-model': shown.model,
+            'data-pending': used === null ? 'true' : undefined,
+          }, modelLabel(shown, names, false)))
+      }
+
+      return {
+        inject: ['slots', 'locale', 'sessions'],
+        apply(ctx) {
+          ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'subagent-models: dictionaries')
+
+          // The Host model catalog only turns ids into the same display names the selector
+          // shows; until it lands (or if it never does) rows show raw ids. Invalidated by the
+          // same inputs the official selector watches, so a provider added mid-session gets
+          // its name on the next open instead of staying a raw id until reload.
+          const names = createSnapshotStore(EMPTY_NAMES)
+          let catalogLoad = null
+          let generation = 0
+          const loadCatalog = (remote) => {
+            const current = names.getSnapshot()
+            if (current.status === 'ready') return Promise.resolve()
+            if (catalogLoad !== null) return catalogLoad
+            const started = generation
+            // Names already on screen stay while reloading; only the status moves.
+            names.set({ ...current, status: 'loading' })
+            catalogLoad = Promise.resolve()
+              .then(() => remote.session.modelCatalog())
+              .then((response) => {
+                if (started !== generation) return
+                names.set(response.ok ? indexCatalog(response.value) : { ...names.getSnapshot(), status: 'error' })
+              })
+              .catch(() => {
+                if (started === generation) names.set({ ...names.getSnapshot(), status: 'error' })
+              })
+              .finally(() => {
+                if (started === generation) catalogLoad = null
+              })
+            return catalogLoad
+          }
+          // Resolves when the attempt is over, so a caller (or a test) can wait on it;
+          // components only fire it, they never block on it.
+          let loadNames = () => Promise.resolve()
+          ctx.inject(['remote', 'remote.session'], (scope) => {
+            loadNames = () => loadCatalog(scope.remote)
+            // Keep the names, forget the "ready": the next mount reloads (a load still in
+            // flight belongs to the old generation and is ignored when it lands).
+            const invalidate = () => {
+              generation += 1
+              catalogLoad = null
+              names.set({ ...names.getSnapshot(), status: 'idle' })
+            }
+            // Not every gateway forwards these; a missing subscriber only costs the reload
+            // on model changes, so never let it break activation.
+            if (typeof scope.remote.$on === 'function') {
+              for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated',
+                'credentials/record-updated', 'credentials/reference-updated']) {
+                scope.remote.$on(event, invalidate)
+              }
+            }
+            // A reconnect is a new Host generation: its names may not apply here at all.
+            if (typeof scope.on === 'function') {
+              scope.on('connection/reset', () => {
+                invalidate()
+                names.set({ ...EMPTY_NAMES, status: 'idle' })
+                loadNames()
+              })
+            }
+            loadNames()
+          })
+
+          const shared = () => ({ hooks: { modelNames: names }, loadNames: () => loadNames() })
+
+          ctx.slots.inject(FOOTER_SLOT, () =>
+            ctx.slots.register(
+              {
+                name: FOOTER_SLOT,
+                id: 'native-pack-subagent-models',
+                // Above the shared task board: the model list belongs to the tree right above it.
+                order: 10,
+                locale: NS,
+                inject: () => ({
+                  ...shared(),
+                  refreshChild: (childId) => {
+                    try {
+                      void ctx.sessions.refreshProjections(childId).catch(() => {})
+                    } catch {
+                      // 会话服务不在时这一行就停在「未读取」，不影响菜单其它部分。
+                    }
+                  },
+                }),
+              },
+              (props) => h(SubagentModelsSection, props),
+            ),
+          )
+
+          ctx.slots.inject(HEADER_SLOT, () =>
+            ctx.slots.register(
+              {
+                name: HEADER_SLOT,
+                id: 'native-pack-subagent-model',
+                order: HEADER_ORDER,
+                locale: NS,
+                inject: () => shared(),
+              },
+              (props) => h(CurrentSubagentModel, props),
+            ),
+          )
+        },
+      }
+      }
+
     const parts = [
       installExporterUi(require),
       installTransferUi(require),
       installCompactUi(require),
+      installSubagentModelsUi(require),
     ]
 
     return {

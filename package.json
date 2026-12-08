@@ -1,7 +1,7 @@
 {
   "name": "dsh-native-pack",
-  "version": "1.0.2",
-  "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与轮末自动压缩（含「插话 / 排队」发送方式，排队时 /compact 等空闲再执行）、把对话续接到另一个模式、空消息守卫。四个日常体验优化合成一个包。",
+  "version": "1.0.3",
+  "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与轮末自动压缩（含「插话 / 排队」发送方式，排队时 /compact 等空闲再执行）、把对话续接到另一个模式、空消息守卫，以及在子代理目录与子代理会话头部直接看到「每个子代理用的是哪个模型」。五个日常体验优化合成一个包。",
   "type": "module",
   "license": "MIT",
   "author": "monta-6969",
@@ -20,6 +20,7 @@
     "session-export",
     "context-compaction",
     "session-preset-transfer",
+    "subagent-models",
     "empty-message"
   ],
   "engines": {

@@ -1,6 +1,6 @@
 # 原生 DSH 插件能力优化包
 
-四个日常体验优化合并成一个 bundle：会话导出、上下文压缩面板、跨模式续接、空消息守卫。每项能力仍然各自一行，可在插件页分别查看状态。
+四个日常体验优化合并成一个 bundle：会话导出、上下文压缩面板、跨模式续接、空消息守卫、子代理模型。每项能力仍然各自一行，可在插件页分别查看状态。
 
 ## 会话导出
 
@@ -64,6 +64,18 @@
 
 原始日志一个字节都不改。两项修复都幂等。配置：`enabled`、`placeholder`、`logRepairs`。
 
+## 子代理模型
+
+DSH 的子代理目录每一行只画「描述 / 名字 / 模式 / 活动状态 / token / 时长」，从不画模型；打开子代理会话后，官方对带地址的子代理会话又刻意不提供 `/model` 与输入框模型选择器。结果是：一屋子子代理在跑，却没有任何地方能看到它们各自用的是哪个模型。
+
+模型其实一直在客户端手里。每个子会话的 `request/header` 记着每次请求实际用的路由，官方的 `modelSelection` 投影把它折成 `{ lastUsed, next }`；子代理目录菜单打开时，官方 `prepareCatalog` 会对每个直接子会话调 `refreshProjections`，读的是**完整**投影集（不是摘要键），所以 `modelSelection` 已经躺在浏览器的 `projectionsBySession[子会话 id].values` 里，只是没人画。子代理身份投影（`subagent` key）折叠 `subagent/descriptor` 时只保留 `mode` 与 `label`，`agentProvider / agentModel / agentReasoningEffort` 当场丢掉——所以不能指望从那一行里读。
+
+本能力只做「画出来」，不加 Host 半边、不写新投影、不改官方行：
+
+- **目录页脚**：`conversation.session.header.actions.subagent.footer`（官方留给共享任务列表的槽位）里按目录顺序列出每个子代理与 `模型 · 推理强度`。已经展开过的下级一并列出、按层级缩进一级；`external` 模式的条目（外部执行，没有本地会话）标为「外部执行」；还没读过投影的直接子会话先显示「未读取」，同时对它触发一次 `refreshProjections`（与官方开菜单时做的是同一件事，官方自身也会去重正在进行的读取），读到后显示「尚未发起请求」或实际模型；有 `next` 却没有 `lastUsed` 时显示「将使用 …」并同样变淡——那是它下一次请求会用的路由，还没被任何请求消费过。顶部右侧汇总「N 个子代理 · M 种模型」，路由相同只算一种。
+- **头部标签**：当前会话本身是子代理时，会话头部（`conversation.session.header.actions`，order 12，紧随官方目录触发器）补一枚模型标签。取 `lastUsed`；没有 `lastUsed` 只有 `next` 时显示「将使用」并在 `title` 里说明。根会话不渲染——那里的输入框本来就有选择器。
+- **显示名**：模型 id 与推理强度 id 换成 Host 模型目录里的显示名（`remote.session.modelCatalog()`），拿不到就原样显示 id。同一个模型 id 出现在多个 provider 下时，那一行带 `provider/` 前缀，避免两行看起来一模一样。目录在模型清单、凭据、设置变化与重连时失效重读，与官方选择器盯的是同一组事件。
+
 ## 限制
 
 - 依赖官方 `compaction-basic`、`command-compact`、`sessionQuery`、`attachments`、`agentPresets` 等服务；缺服务时对应能力明确停手。
@@ -71,3 +83,4 @@
 - 压缩队列在 Host 进程内存里，应用重启会丢。
 - 同名同尺寸图片仍只能按出现顺序区分。
 - 只适配 Web / Desktop 的对话页槽位；官方换实现时面板可能退回官方圆环，不会白屏。
+- 子代理模型只读「最近一次请求」：子代理在一个会话里中途换过模型时，列表显示的是最后一次实际用的路由，不是它历史上用过的全部。外部执行（`external`）的子代理没有本地事件流，除名额外的信息一概不显示。

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Native DSH capability pack",
-    "description": "Four everyday experience fixes in one bundle: export a Session to a folder and copy its path, auto-compact with a threshold panel, carry a conversation into another mode, and repair the empty message a failed retry leaves behind. The compact panel also adds an interject / queue switch beside send, and in queue mode /compact waits for the next idle moment. Each capability keeps its own row in Plugins.",
+    "description": "Five everyday experience fixes in one bundle: export a Session to a folder and copy its path, auto-compact with a threshold panel, carry a conversation into another mode, repair the empty message a failed retry leaves behind, and show which model every subagent actually runs in the subagent catalog and in a subagent Session's header. The compact panel also adds an interject / queue switch beside send, and in queue mode /compact waits for the next idle moment. Each capability keeps its own row in Plugins.",
     "detail": "docs/DETAIL.md"
   }
 }
