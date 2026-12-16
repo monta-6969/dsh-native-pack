@@ -18,7 +18,7 @@ const check = (name, condition, detail = '') => {
 
 const DEFAULT = 0.27
 const WINDOW = 1000000
-const flag = { presetThrows: false, rosterEmpty: false, tokenMeterThrows: false, projectionRejects: false }
+const flag = { presetThrows: false, rosterEmpty: false, tokenMeterThrows: false, projectionRejects: false, admit: undefined }
 const sessions = {
   's-cordis': { id: 's-cordis', presetId: 'cordis' },
   's-fresh': { id: 's-fresh', presetId: 'cordis' }
@@ -71,7 +71,10 @@ const mount = () => {
         commands: { execute: async () => ({ result: { kind: 'success', text: '' } }) },
         tools: { get: () => undefined },
         settings: { describe: () => [{ ns: 'auto-compact', value: { threshold: DEFAULT } }] },
-        connection: { requestRejection: () => undefined },
+        // 0.3.0 的宿主只提供 admit()；旧 requestRejection 仍作为兼容路径保留。
+        connection: flag.admit === undefined
+          ? { requestRejection: () => undefined }
+          : { admit: () => (flag.admit === 'peer' ? { peer: {} } : { rejection: flag.admit }) },
         on: () => () => {}
       }
       scoped.effect = (factory) => factory()
@@ -196,6 +199,19 @@ const call = async (route, body, table = routes) => {
   rmSync(prefsFile, { recursive: true, force: true })
   check('8.1 写不进去时明确报错', payload.ok === false && typeof payload.message === 'string', JSON.stringify(payload))
   check('8.2 报错里带系统原因', /EISDIR|EPERM|EACCES|ENOTDIR/.test(String(payload.message)), String(payload.message))
+}
+
+// ---- 9. 0.3.0 的 connection.admit：{rejection} 拒绝，{peer} 放行 ----
+{
+  flag.admit = 403
+  const rejectingRoutes = mount()
+  const rejected = await call('state', { sessionId: 's-cordis' }, rejectingRoutes)
+  check('9.1 admit 拒绝时路由回同样的状态码', rejected.status === 403 && rejected.payload.ok === false, JSON.stringify(rejected))
+  flag.admit = 'peer'
+  const admittingRoutes = mount()
+  const admitted = await call('state', { sessionId: 's-cordis' }, admittingRoutes)
+  check('9.2 admit 给出 peer 时照常处理', admitted.status === 200 && admitted.payload.ok === true, JSON.stringify(admitted.payload))
+  flag.admit = undefined
 }
 
 console.warn = warn

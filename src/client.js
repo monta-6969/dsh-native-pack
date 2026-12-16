@@ -19,7 +19,10 @@ window.__ModuleLoader__.load({
     function installExporterUi(require) {
   
       const { jsx } = require('react/jsx-runtime');
-      const ui = require('@deepseek-ai/dsh-client-ui-primitives');
+      // 0.2.3 起 ui-primitives 变成 `immediately` 动态插件包：包根在 Node 里只剩空的
+      // Host 入口，实体导出全在 `./client` 子路径（浏览器里两个说明符指向同一行，
+      // 但官方代码一律只写 `/client`，这里跟上）。
+      const ui = require('@deepseek-ai/dsh-client-ui-primitives/client');
       const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
   
       /** Locale namespace owned by this bundle. */
@@ -283,7 +286,7 @@ window.__ModuleLoader__.load({
     // ── 转换对话模式：菜单子项与导航（原 dsh-session-preset-transfer）
     function installTransferUi(require) {
   
-      const ui = require('@deepseek-ai/dsh-client-ui-primitives');
+      const ui = require('@deepseek-ai/dsh-client-ui-primitives/client');
   
       /** Locale namespace owned by this bundle. */
       const NS = 'session-preset-transfer';
@@ -722,6 +725,12 @@ window.__ModuleLoader__.load({
           // (keep the ring; the next poll recovers).
           if (payload === undefined || typeof payload !== 'object' || payload === null)
             return { ok: false, message: `HTTP ${response.status}`, status: response.status }
+          // 0.3.0 的鉴权门回的是 `{"error":"unauthorized"}`：没有 message 时把 error /
+          // HTTP 状态带进提示，别让用户只看到一句空荡荡的「失败」。
+          if (typeof payload.message !== 'string' && typeof payload.error === 'string')
+            return { ...payload, message: payload.error, status: response.status }
+          if (payload.ok === false && typeof payload.message !== 'string')
+            return { ...payload, message: `HTTP ${response.status}`, status: response.status }
           return { ...payload, status: response.status }
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : String(error) }
@@ -2043,7 +2052,7 @@ window.__ModuleLoader__.load({
       }
       }
 
-    // ── 子代理模型：目录页脚「子代理模型」清单 + 子会话头部的模型标签
+    // ── 子代理模型：会话面板「子代理模型」分栏 + 子会话头部的模型标签
     //
     // 为什么需要它：官方子代理目录（ui-subagent）每一行只画「描述 / 名字 / 模式 /
     // 活动状态 / token / 时长」，从不画模型；子代理身份投影（dsh-subagent 的 `subagent`
@@ -2058,8 +2067,10 @@ window.__ModuleLoader__.load({
     // `projectionsBySession[childId].values` 里，只是没人把它画出来。
     //
     // 这里只做「画出来」这一件事：不加 Host 半边、不写新投影、不改官方行。
-    //   1. 目录菜单底部的官方页脚槽位（…subagent.footer）里按目录顺序列出
-    //      「子代理 → 模型 · 推理强度」；官方树已经展开过的下级也一并列出；
+    //   1. 会话面板里新增一个静态分栏（`conversation.session.panel.section`），按目录
+    //      顺序列出「子代理 → 模型 · 推理强度」；官方树已经展开过的下级也一并列出；
+    //      0.2.2-rc.3 起子代理条目整体搬进会话面板，旧的目录菜单页脚槽位
+    //      （`…header.actions.subagent.footer`）已随那个菜单一起删除；
     //   2. 当前打开的会话本身是子代理时，头部补一枚模型标签——官方对「有地址的
     //      子代理会话」刻意不提供 /model 与输入框选择器，于是看子代理对话时
     //      哪儿都看不到它在用哪个模型。
@@ -2071,12 +2082,14 @@ window.__ModuleLoader__.load({
 
       /** Locale namespace owned by this feature. */
       const NS = 'subagent-models'
-      /** Official footer slot below the root Session's subagent tree. */
-      const FOOTER_SLOT = 'conversation.session.header.actions.subagent.footer'
+      /** Session-panel section list (list kind: it requires `id`, `order` and `label`). */
+      const SECTION_SLOT = 'conversation.session.panel.section'
       /** Title-adjacent header actions; the official catalog trigger sits at order 10. */
       const HEADER_SLOT = 'conversation.session.header.actions'
       /** Right after the subagent catalog trigger (10), before background jobs (20). */
       const HEADER_ORDER = 12
+      /** Section order: right after the built-in Environment section (0). */
+      const SECTION_ORDER = 10
 
       const zh = {
         title: '子代理模型',
@@ -2111,21 +2124,10 @@ window.__ModuleLoader__.load({
       /** Display names from the Host's model catalog; empty until loaded, raw ids always work. */
       const EMPTY_NAMES = { status: 'idle', models: {}, providers: {} }
 
-      /** 14px chip glyph in the section header, drawn inline so no Client package is imported. */
-      const ICON = h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
-        h('rect', { x: 4, y: 4, width: 8, height: 8, rx: 1.5, stroke: 'currentColor', strokeWidth: 1.3 }),
-        h('path', {
-          d: 'M6 1.5v2.5M10 1.5v2.5M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5',
-          stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round',
-        }))
-
       /** Styles copied from the official catalog's metrics/rows, under this feature's prefix. */
       const MODELS_CSS = `
   .dnm-models{box-sizing:border-box;min-width:0;margin-top:4px;padding:6px 7px 4px;color:var(--dsw-alias-label-primary);font-size:12px;line-height:17px}
-  .dnm-head{display:flex;align-items:center;gap:7px;margin:0 0 2px;padding:0}
-  .dnm-lead{display:grid;flex:none;place-items:center;width:14px;height:24px;color:var(--dsw-alias-label-tertiary)}
-  .dnm-title{flex:none;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500;line-height:24px}
-  .dnm-summary{margin-inline-start:4px;flex:1 1 auto;min-width:0;padding-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dnm-summary{margin:0 0 2px;padding-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .dnm-list{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
   .dnm-row{box-sizing:border-box;display:flex;align-items:center;gap:7px;min-height:26px;padding:3px 6px 3px 9px;border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-primary)}
   @media (hover:hover){.dnm-row:hover{background:var(--dsw-alias-interactive-bg-hover)}}
@@ -2286,17 +2288,15 @@ window.__ModuleLoader__.load({
             ? t('summaryOne', { agents: rows.length })
             : t('summary', { agents: rows.length, models: routes.size })
 
-        // Only rendered with rows, so it always sits below the official tree.
+        // 分栏标题由会话面板按注册时的 `label` 画，这里只画内容：
+        // 一行汇总 + 每个后代一行。空列表时整节返回 null（面板随之隐藏标题）。
         return h('section', {
           className: 'dnm-models',
           'aria-label': t('title'),
           'data-subagent-models': '',
         },
           h('style', { key: 'style' }, MODELS_CSS),
-          h('h3', { className: 'dnm-head' },
-            h('span', { className: 'dnm-lead' }, ICON),
-            h('span', { className: 'dnm-title' }, t('title')),
-            h('span', { className: 'dnm-summary' }, summary)),
+          h('p', { className: 'dnm-summary', key: 'summary' }, summary),
           h('ul', { className: 'dnm-list' }, rows.map((row) => {
             const name = row.entry.name ?? row.entry.label ?? row.entry.id
             const text = modelText(row, names, ambiguous, t)
@@ -2371,6 +2371,9 @@ window.__ModuleLoader__.load({
         inject: ['slots', 'locale', 'sessions'],
         apply(ctx) {
           ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'subagent-models: dictionaries')
+          // 分栏标题（`label`）与 `aria-label` 共用同一份文案：`label` 允许给 thunk，
+          // 所以切换语言后会话面板重画标题时会跟着变。
+          const t = ctx.locale.bind(NS)
 
           // The Host model catalog only turns ids into the same display names the selector
           // shows; until it lands (or if it never does) rows show raw ids. Invalidated by the
@@ -2387,7 +2390,8 @@ window.__ModuleLoader__.load({
             // Names already on screen stay while reloading; only the status moves.
             names.set({ ...current, status: 'loading' })
             catalogLoad = Promise.resolve()
-              .then(() => remote.session.modelCatalog())
+              // 0.2.3 起模型目录挂在 `models` Remote 命名空间（旧 `session.modelCatalog` 已删）。
+              .then(() => remote.models.catalog())
               .then((response) => {
                 if (started !== generation) return
                 names.set(response.ok ? indexCatalog(response.value) : { ...names.getSnapshot(), status: 'error' })
@@ -2403,7 +2407,7 @@ window.__ModuleLoader__.load({
           // Resolves when the attempt is over, so a caller (or a test) can wait on it;
           // components only fire it, they never block on it.
           let loadNames = () => Promise.resolve()
-          ctx.inject(['remote', 'remote.session'], (scope) => {
+          ctx.inject(['remote', 'remote.models'], (scope) => {
             loadNames = () => loadCatalog(scope.remote)
             // Keep the names, forget the "ready": the next mount reloads (a load still in
             // flight belongs to the old generation and is ignored when it lands).
@@ -2433,13 +2437,14 @@ window.__ModuleLoader__.load({
 
           const shared = () => ({ hooks: { modelNames: names }, loadNames: () => loadNames() })
 
-          ctx.slots.inject(FOOTER_SLOT, () =>
+          ctx.slots.inject(SECTION_SLOT, () =>
             ctx.slots.register(
               {
-                name: FOOTER_SLOT,
+                name: SECTION_SLOT,
                 id: 'native-pack-subagent-models',
-                // Above the shared task board: the model list belongs to the tree right above it.
-                order: 10,
+                // 排在「环境」（0）之后：模型清单属于会话事实，靠前但让环境先说话。
+                order: SECTION_ORDER,
+                label: () => t('title'),
                 locale: NS,
                 inject: () => ({
                   ...shared(),

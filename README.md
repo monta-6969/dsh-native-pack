@@ -1,6 +1,6 @@
 # 原生 DSH 插件能力优化包（dsh-native-pack）
 
-把五个解决 DSH 日常痛点的能力合进一个 bundle：会话导出为本地目录（含图片）并复制路径、上下文占用圆环与轮末空闲自动压缩（含发送方式开关与 `/compact` 排队）、把进行中的对话无损续接到另一个模式、自动修复断网重试留下的空用户消息，以及直接看到每个子代理用的是哪个模型。前四项在「插件」页各自独立成行；「子代理模型」是纯浏览器侧能力，沿用压缩面板那一行（同一份 `src/client.js`），不额外占一行。
+把六个解决 DSH 日常痛点的能力合进一个 bundle：会话导出为本地目录（含图片）并复制路径、上下文占用圆环与轮末空闲自动压缩（含发送方式开关与 `/compact` 排队）、把进行中的对话无损续接到另一个模式、自动修复断网重试留下的空用户消息、直接看到每个子代理用的是哪个模型，以及在 0.3.0 配置写入剪掉手工 provider 后自动把请求改投到会话当前选中的新模型。前五项在「插件」页各自独立成行；「子代理模型」是纯浏览器侧能力，沿用压缩面板那一行（同一份 `src/client.js`），不额外占一行。
 
 ## 你会看到什么
 
@@ -10,7 +10,7 @@
 | **压缩面板与自动压缩** | 输入框下方「上下文已用」圆环（`conversation.composer.dock` 槽位）：展开可见系统提示词/工具定义/对话消息 token 构成、累计成功压缩次数、1%–99% 自动压缩阈值滑条（按对话预设分开保存，默认 35%）与「立即压缩」按钮。轮末达到阈值时，在 `agent/status` 变为 `idle` 的瞬间优先执行 `/compact`（抢在 goal 下一轮之前）。 |
 | **跨模式续接** | 会话头部「…」与左侧会话行「…」菜单新增「转换对话模式」，子菜单列出全部模式。选其他模式会新建目标模式会话，原样继承到最近完成轮次（含轮末独立事件）为止的事件、附加 `session/end-seed` 并打开；选当前模式显示「（当前 · 重新载入）」，用于让修改后的模式配置立即生效。 |
 | **空消息守卫** | 无界面按钮，在 Host 的 `agent/pre-step` 自动生效。生成中途断网或超时后点「重试」会发出 content 为空的用户消息，守卫在请求发出前将其替换为占位文本让重试当轮成功，同时用 surface `replace` 阴影掉表面上的空节点，原始日志一字节不改。 |
-| **子代理模型** | 子代理目录（会话头部的子代理树）底部新增「子代理模型」一节，按目录顺序列出每个子代理及其最近一次请求实际使用的模型与推理强度（如 `deepseek-v4.1-flash · max`），已展开的下级按层级缩进、外部执行的条目单独标注、还没读过投影的显示「未读取」并自动补读一次、还没发过请求但已排好路由的显示「将使用 …」；顶部右侧汇总「N 个子代理 · M 种模型」。打开某个子代理会话时，标题旁再补一枚同样的模型标签——官方对子代理会话刻意隐藏了 `/model` 与输入框模型选择器，这枚标签是那里唯一能看到模型的入口。 |
+| **子代理模型** | 会话面板（标题栏开关打开的面板）新增「子代理模型」分栏，按目录顺序列出每个子代理及其最近一次请求实际使用的模型与推理强度（如 `deepseek-v4.1-flash · max`），已展开的下级按层级缩进、外部执行的条目单独标注、还没读过投影的显示「未读取」并自动补读一次、还没发过请求但已排好路由的显示「将使用 …」；顶部一行汇总「N 个子代理 · M 种模型」。打开某个子代理会话时，标题旁再补一枚同样的模型标签——官方对子代理会话刻意隐藏了 `/model` 与输入框模型选择器，这枚标签是那里唯一能看到模型的入口。 |
 
 ## 发送方式与排队压缩
 
@@ -54,11 +54,12 @@ dsh plugin --profile <profile> add https://github.com/monta-6969/dsh-native-pack
 
 ## Loader 行与配置
 
-本包通过 `cordis.patch.yml` 向 profile 插入七行，可在宿主「插件」页单独开关，或在 profile 的 `cordis.patch.yml` 中按行覆盖配置：
+本包通过 `cordis.patch.yml` 向 profile 插入八行，可在宿主「插件」页单独开关，或在 profile 的 `cordis.patch.yml` 中按行覆盖配置：
 
 | 行 id | 模块 | 作用 |
 | --- | --- | --- |
 | `auto-compact` | `dsh-native-pack/auto-compact.js` | 轮末判定占用并在真正空闲时自动 `/compact`；`threshold`（默认 `0.35`）用于未单独设过阈值的预设 |
+| `llm-rescue` | `dsh-native-pack/llm-rescue.js` | 0.3.0 配置写入剪掉手工 provider 后，把缺失 provider 的主对话/`/compact` 摘要请求改投到会话当前选中的新模型（或可用路由），避免 `NO_ADAPTER` 卡死 |
 | `compact-backend` | `@deepseek-ai/dsh-compaction-basic` | 官方压缩后端；显式设 `auto: true`、`thresholdRatio: 0.8` 作为轮内安全兜底 |
 | `compact-command` | `@deepseek-ai/dsh-command-compact` | 官方 `/compact` 命令 |
 | `compact-control` | `dsh-native-pack` | 面板 Host 半边：五条 `/api/coding-next/compact/*` 路由（`state` / `threshold` / `run` / `queue` / `cancel`）与 `compactPanel.compactions` 投影 |
@@ -87,9 +88,20 @@ dsh plugin --profile <profile> add https://github.com/monta-6969/dsh-native-pack
 
 ## 兼容性
 
-- **DSH 版本**：`engines.dsh` 声明为 `>=0.2.2-rc.3 <=0.2.2-rc.5`（即 `0.2.2-rc.3` … `0.2.2-rc.5`）。
-- **宿主服务耦合**：只依赖宿主公开服务（`commands`、`agents`、`tokenMeter`、`sessionQuery`、`attachments`、`agentPresets`、`settings`、`llm` 等），没有对官方包的裸 `import`；某个服务缺失时，对应能力明确停手并给出状态，不影响其余行。
-- **浏览器槽位**：客户端脚本（`src/client.js`）只适配 Web / Desktop 对话页槽位。官方改版后，槽位不在就退回官方圆环；只是官方圆环的类名或结构变了，则可能并排出现两个圆环——两种情况都不会白屏。
+- **DSH 版本**：`engines.dsh` 声明为 `^0.3.0-rc.1`。0.3.0-rc.1 起宿主有多处破坏性变更，本包已按 `docs/upgrade-guide` 完成迁移（见下方「0.3.0 迁移点」），并在 0.3.0-rc.2 上复核通过。
+- **宿主服务耦合**：只依赖宿主公开服务（`commands`、`agents`、`tokenMeter`、`sessionQuery`、`attachments`、`agentPresets`、`settings`、`llm`、`connection`、`webServer`、`sessionProjections` 等），没有对官方包的裸 `import`；某个服务缺失时，对应能力明确停手并给出状态，不影响其余行。
+- **浏览器槽位**：客户端脚本（`src/client.js`）只适配 Web / Desktop 对话页槽位。0.3.0 里 `ui-primitives` 等三个包变成 `immediately` 动态插件包，本包按官方写法从 `<包名>/client` 取导出；官方改版后，槽位不在就退回官方圆环；只是官方圆环的类名或结构变了，则可能并排出现两个圆环——两种情况都不会白屏。
+
+### 0.3.0 迁移点
+
+| 旧写法 | 0.3.0-rc.1 |
+| --- | --- |
+| `require('@deepseek-ai/dsh-client-ui-primitives')` | `require('@deepseek-ai/dsh-client-ui-primitives/client')`（包根在 Node 里只剩空 `apply`） |
+| `remote.session.modelCatalog()` | `remote.models.catalog()`（模型目录改挂 `models` Remote 命名空间） |
+| `conversation.session.header.actions.subagent.footer` | 该页脚槽位已随子代理菜单一起删除；改用会话面板分栏 `conversation.session.panel.section`（list，需要 `id` / `order` / `label`） |
+| `connection.requestRejection(req)` | `connection.admit(req)`，返回 `{ peer }` 或 `{ rejection }` |
+| `subagentModelSelection.current()` | `subagentModelSelection.allowedRoutes()`（关闭时 `undefined`）——子代理选型改为每次调用现读 Host 设置 |
+| `configEditor.entries()[i].config.id` | `entry.options.id` / `entry.options.name`（返回的是 loader 的 `Entry`） |
 
 ## 已知限制
 
@@ -107,7 +119,7 @@ dsh plugin --profile <profile> add https://github.com/monta-6969/dsh-native-pack
 node --test "test/*.test.mjs"
 ```
 
-当前仓库共 74 项测试全数通过，覆盖：导出目录清理/并发锁/路径防越界/图片标签重写、偏好边车文件读写与损坏留档、压缩阈值上下限（1%–99%）与五条路由及边界条件、轮末自动压缩按预设分阈、跨模式续接边界切分/种子补齐/策略改写/标题截断/半成品归档、空消息守卫双重修复与幂等性、子代理模型清单的行序/缩进/去重计数/补读/目录失效换代，以及合并后 `src/client.js` 在替身环境下的槽位加载与交互冒烟验证。更多实现细节见 [docs/DETAIL.md](docs/DETAIL.md)。
+当前测试全数通过（`node --test "test/*.test.mjs"`，另含四个把 `src/client.js` 真正执行一遍的替身冒烟脚本），覆盖：导出目录清理/并发锁/路径防越界/图片标签重写、偏好边车文件读写与损坏留档、压缩阈值上下限（1%–99%）与五条路由及边界条件、轮末自动压缩按预设分阈、跨模式续接边界切分/种子补齐/策略改写/标题截断/半成品归档、空消息守卫双重修复与幂等性、子代理模型清单的行序/缩进/去重计数/补读/目录失效换代，以及 0.3.0 迁移点（`connection.admit` 准入、`allowedRoutes()` 现读设置、会话面板分栏注册）。更多实现细节见 [docs/DETAIL.md](docs/DETAIL.md)。
 
 ## 许可
 

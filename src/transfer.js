@@ -251,7 +251,14 @@ function recordedPresetOf(events, headerPreset) {
   return typeof headerPreset === 'string' && headerPreset !== '' ? headerPreset : undefined
 }
 
-/** Event that authorizes explicit child provider/model routes in one Session. */
+/**
+ * Event that (for older Hosts) authorized explicit child provider/model routes
+ * in one Session.
+ *
+ * 0.2.2-rc.5 起子代理选型改为「每次调用现读当前 Host 设置」，0.3.0 的 Host 既不写也
+ * 不读这条记录（事件类型仍登记在案，写入合法）。这里仍然写它，是为了让**旧版**
+ * Host 读到的授权和新会话一致；新版 Host 直接看设置，二者结论相同。
+ */
 const MODEL_SELECTION_POLICY_EVENT = 'subagent/model-selection-policy'
 
 /**
@@ -304,6 +311,11 @@ function recordedRoutesOf(events) {
  * seeded ones, which is exactly why a carried Session needs this route to write
  * it: without a record, explicit child selection is limited to the parent route
  * and any other provider/model is refused.
+ *
+ * Since 0.2.2-rc.5 the subagent model selection is a live Host setting read at
+ * every call: the service answers `allowedRoutes()` (undefined while the opt-in
+ * is off) instead of a per-call `current()` snapshot, so the carried Session
+ * receives what a fresh one would right now.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  * @returns {{provider: string, model: string}[] | undefined} the opt-in routes, when the setting is on.
  */
@@ -311,14 +323,13 @@ function configuredRoutes(ctx) {
   const settings = ctx.get('subagentModelSelection')
   if (settings === undefined) return undefined
   try {
-    const current = typeof settings.current === 'function'
-      ? settings.current()
-      : {
-        enabled: readConfigValue(settings.config?.enabled),
-        allowedModels: readConfigValue(settings.config?.allowedModels),
-      }
-    if (current?.enabled !== true) return undefined
-    return carriedRoutes(current.allowedModels)
+    if (typeof settings.allowedRoutes === 'function') return carriedRoutes(settings.allowedRoutes())
+    if (typeof settings.current === 'function') {
+      const current = settings.current()
+      return current?.enabled === true ? carriedRoutes(current.allowedModels) : undefined
+    }
+    const enabled = readConfigValue(settings.config?.enabled)
+    return enabled === true ? carriedRoutes(readConfigValue(settings.config?.allowedModels)) : undefined
   } catch {
     /* an inconsistent opt-in authorizes nothing, exactly like the setting's own reader */
     return undefined

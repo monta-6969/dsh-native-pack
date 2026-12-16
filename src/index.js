@@ -307,17 +307,26 @@ function isTrusted(request) {
 }
 
 /**
- * 宿主准入：`connection.requestRejection(req)` 是 DSH 自己的 Host/Origin 校验加上
- * 浏览器登录态校验，官方 open-in-app 的每条路由都先问它一次。返回 `undefined`
- * 表示放行，返回数字就是该回的状态码。旧版宿主上这个服务可能不存在，那就退回
- * 下面的 `isTrusted`，不让插件变成装不上。
+ * 宿主准入：`connection.admit(req)` 是 DSH 自己的 Host/Origin 校验加上浏览器登录态校验
+ * （0.3.0 起取代已移除的 `requestRejection`），官方 open-in-app 的每条路由都先问它一次。
+ * 返回 `undefined` 表示放行，返回数字就是该回的状态码。旧版宿主上这个服务可能只有
+ * `requestRejection`，那就退回它；两者都没有时退回下面的 `isTrusted`，不让插件变成装不上。
  *
  * @param {unknown} connection
  * @param {import('node:http').IncomingMessage} request
  * @returns {number | undefined}
  */
 function hostRejection(connection, request) {
-  if (!connection || typeof connection.requestRejection !== 'function') return undefined
+  if (!connection || typeof connection !== 'object') return undefined
+  if (typeof connection.admit === 'function') {
+    try {
+      const admission = connection.admit(request)
+      return typeof admission?.rejection === 'number' ? admission.rejection : undefined
+    } catch {
+      return 403
+    }
+  }
+  if (typeof connection.requestRejection !== 'function') return undefined
   try {
     return connection.requestRejection(request)
   } catch {
@@ -556,12 +565,14 @@ export function apply(ctx) {
         // 服务没就绪：先用 id 显示，下次轮询再试（不写缓存）。
         return presetId
       }
-      // roster 里没有名字时退回 preset 声明行：那一行的 config 里就写着 id/name。
+      // roster 里没有名字时退回 preset 声明行：那一行的 id/name 写在 options 里
+      // （0.3.0 的 `configEditor.entries()` 返回 loader 的 Entry，不再是 `entry.config`）。
       if (name === presetId) {
         try {
           const entries = ctx.get('configEditor')?.entries?.() ?? []
-          const declared = entries.find((entry) => entry?.config?.id === presetId)?.config?.name
-          if (typeof declared === 'string' && declared !== '') name = declared
+          const declared = entries.find((entry) => (entry?.options?.id ?? entry?.config?.id) === presetId)
+          const declaredName = declared?.options?.name ?? declared?.config?.name
+          if (typeof declaredName === 'string' && declaredName !== '') name = declaredName
         } catch {
           // 没有 configEditor：显示 id 也不影响功能。
         }

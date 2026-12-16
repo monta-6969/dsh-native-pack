@@ -1,7 +1,7 @@
 {
   "name": "dsh-native-pack",
   "version": "1.0.3",
-  "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与轮末自动压缩（含「插话 / 排队」发送方式，排队时 /compact 等空闲再执行）、把对话续接到另一个模式、空消息守卫，以及在子代理目录与子代理会话头部直接看到「每个子代理用的是哪个模型」。五个日常体验优化合成一个包。",
+  "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与轮末自动压缩（含「插话 / 排队」发送方式，排队时 /compact 等空闲再执行）、缺失 provider 自动改投当前选中模型、把对话续接到另一个模式、空消息守卫，以及在子代理目录与子代理会话头部直接看到「每个子代理用的是哪个模型」。六个日常体验优化合成一个包。",
   "type": "module",
   "license": "MIT",
   "author": "monta-6969",
@@ -24,11 +24,12 @@
     "empty-message"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.3 <=0.2.2-rc.5"
+    "dsh": "^0.3.0-rc.1"
   },
   "exports": {
     ".": "./src/index.js",
     "./auto-compact.js": "./src/compact/auto-compact.js",
+    "./llm-rescue.js": "./src/llm/rescue.js",
     "./export.js": "./src/export.js",
     "./transfer.js": "./src/transfer.js",
     "./guard.js": "./src/guard.js",
@@ -61,6 +62,7 @@
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-context-menu",
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-locale"
       ]

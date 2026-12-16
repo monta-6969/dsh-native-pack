@@ -94,7 +94,7 @@ const module = factory((name) => {
   if (name === 'react') return react.React
   if (name === 'react-dom') return { createPortal: (element, container) => ({ $$portal: true, element, container }) }
   if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ $$el: true, type, props: props ?? {}, children: [] }) }
-  if (name === '@deepseek-ai/dsh-client-ui-primitives') {
+  if (name === '@deepseek-ai/dsh-client-ui-primitives/client') {
     return {
       writeClipboard: async () => false,
       Toast: function Toast() { return null },
@@ -161,11 +161,12 @@ const ctx = {
   contextMenus: { register: () => () => {}, notify: () => {} },
   uiWorkspace: { openSession: () => {} },
   inject: (names, callback) => {
-    if (names.join(',') !== 'remote,remote.session') return
+    if (names.join(',') !== 'remote,remote.models') return
     callback({
       remote: {
-        session: {
-          modelCatalog: async () => {
+        models: {
+          // 0.2.3 起模型目录挂在 `models` Remote 命名空间（旧 `session.modelCatalog` 已删）。
+          catalog: async () => {
             catalogCalls += 1
             const answer = catalogAnswer
             if (catalogGate !== null) await catalogGate
@@ -185,11 +186,13 @@ const ctx = {
 module.apply(ctx)
 await settle()
 
-const FOOTER = 'conversation.session.header.actions.subagent.footer#native-pack-subagent-models'
+const FOOTER = 'conversation.session.panel.section#native-pack-subagent-models'
 const HEADER = 'conversation.session.header.actions#native-pack-subagent-model'
 const footer = slots.get(FOOTER)
 const header = slots.get(HEADER)
-check('2.1 页脚槽位注册在官方目录页脚（order 10）', footer?.options?.order === 10, [...slots.keys()].join(','))
+check('2.1 注册为会话面板分栏（order 10，紧随「环境」之后）', footer?.options?.order === 10, [...slots.keys()].join(','))
+check('2.1b 分栏标题走 locale 词典（label 是 thunk，切换语言后跟着变）',
+  typeof footer?.options?.label === 'function' && footer.options.label() === '子代理模型', String(footer?.options?.label))
 check('2.2 头部槽位注册在会话头动作带（order 12，紧随官方目录触发器）', header?.options?.order === 12)
 check('2.3 两处都走自己的 locale 命名空间', footer?.options?.locale === 'subagent-models' && header?.options?.locale === 'subagent-models')
 check('2.4 字典已注册（中英）', dictionaries.get('subagent-models')?.zh?.title === '子代理模型' && dictionaries.get('subagent-models')?.en?.title === 'Subagent models')

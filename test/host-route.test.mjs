@@ -730,3 +730,46 @@ test('a mode name with full-width parentheses keeps counting reloads', async () 
   const recorded = agentsStub.appended.find(entry => entry.type === 'session/title')
   assert.equal(recorded.data.title, `原始（${label} · reload 2）`)
 })
+
+test('0.3.0: the child routes come from allowedRoutes() of the live setting', async () => {
+  // 0.3.0 的子代理选型服务只答 allowedRoutes()（关闭时 undefined），没有 current()。
+  const routes = [{ provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }]
+  const agentsStub = agents()
+  const route = mount({
+    agentPresets: presets(),
+    agents: agentsStub,
+    sessionQuery: sessionQuery(),
+    subagentModelSelection: { allowedRoutes: () => routes },
+  })
+
+  const body = await (await route.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))).json()
+  assert.equal(body.modelSelection, 1)
+  assert.deepEqual(
+    agentsStub.appended.map(entry => entry.type),
+    ['agent-preset/selected', 'subagent/model-selection-policy', 'session/title'],
+  )
+  assert.deepEqual(agentsStub.appended[1].data, { allowedModels: routes })
+})
+
+test('0.3.0: an all-off allowedRoutes() falls back to the session default route', async () => {
+  const authorized = [{ provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }]
+  const source = [...conversation(), ev('subagent/model-selection-policy', { allowedModels: authorized })]
+  const agentsStub = agents()
+  const route = mount({
+    agentPresets: presets(),
+    agents: agentsStub,
+    sessionQuery: sessionQuery(source),
+    subagentModelSelection: { allowedRoutes: () => undefined },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'commandcode', model: 'deepseek-v4.1-flash-fast' }) },
+  })
+
+  const body = await (await route.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))).json()
+  assert.equal(body.modelSelection, 1)
+  const [creation] = agentsStub.created
+  assert.deepEqual(
+    creation.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
+    [{ allowedModels: [{ provider: 'commandcode', model: 'deepseek-v4.1-flash-fast' }] }],
+    'the opt-in being off narrows the inherited policy to the default route',
+  )
+  assert.deepEqual(agentsStub.appended.map(entry => entry.type), ['agent-preset/selected', 'session/title'])
+})

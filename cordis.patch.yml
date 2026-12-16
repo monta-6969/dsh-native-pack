@@ -4,6 +4,8 @@
 #
 #   auto-compact         轮末判定上下文占用，真正空闲时替用户敲一次官方 /compact；
 #                        阈值按对话预设分开（边车文件 dsh-native-pack.prefs.json）。
+#   llm-rescue           0.3.0 配置写入会剪掉手工 provider；该行在 llm/stream 入口
+#                        把缺失 provider 的请求改投到会话当前选中的新模型。
 #   compact-backend      官方压缩后端；显式 auto/thresholdRatio 0.8，是轮内安全兜底。
 #   compact-command      官方 /compact 命令。
 #   compact-control      面板 Host 半边（三条 /api/coding-next/compact/* 路由）+
@@ -20,6 +22,18 @@
       name: 'dsh-native-pack/auto-compact.js'
       config:
         threshold: 0.35
+    # 0.3.0 的配置写入会把 llm-pi-ai.providers 里手工加的 provider 剪掉；
+    # 这一行在 llm/stream 入口把「没有适配器的 provider」改投到仍可用的路由，
+    # 让主对话和 /compact 摘要请求都不会卡死在 NO_ADAPTER。
+    - id: llm-rescue
+      name: 'dsh-native-pack/llm-rescue.js'
+      # 会话当前选中项优先级最高；读不到会话选择（例如无 agent 的后台请求）时，
+      # commandcode 的旧请求仍默认投到用户切过去的新模型。
+      config:
+        fallbacks:
+          commandcode:
+            provider: dsh-opencode-go
+            model: deepseek-v4.1-flash
     - id: compact-backend
       name: '@deepseek-ai/dsh-compaction-basic'
       config:

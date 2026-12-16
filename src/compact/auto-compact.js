@@ -73,8 +73,12 @@ const CHARS_PER_TOKEN = 3.5
 /** append 重入保护的兜底识别。 */
 const REENTRY = /cannot reenter|reenter while/i
 
-/** 一个可编辑字段：数字。根节点整体标了 volatile，设置界面才会收进表单。 */
-const field = (description) => ({ type: 'number', meta: { volatile: true, description } })
+/**
+ * 一个可编辑字段：数字。根节点整体标了 volatile，设置界面就会把整棵子树收进表单；
+ * 子节点**不能**再标 volatile——0.3.0 的 `validateVolatilePlacement()` 明确拒绝
+ * 「volatile 套 volatile」（投影阶段直接抛错），所以这里只留 description。
+ */
+const field = (description) => ({ type: 'number', meta: { description } })
 
 /**
  * 手工构造的 Config 描述符：形状与 schemastery 输出一致（type/dict/meta/toJSON），
@@ -86,6 +90,10 @@ const field = (description) => ({ type: 'number', meta: { volatile: true, descri
 export const Config = Object.assign(
   {
     type: 'object',
+    // 0.3.0 的 isNativeConfigSchema() 以 `Symbol.for('schemastery') === true` 判定
+    // 「原生可配置 schema」；手写的形状再像，少了这个标记就会被归成 unsupported，
+    // 设置表单不再投影这个字段，于是「阈值保存不了 / 回退 0.35」。
+    [Symbol.for('schemastery')]: true,
     meta: { volatile: true },
     dict: {
       threshold: field(

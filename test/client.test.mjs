@@ -226,7 +226,7 @@ const module = factory((name) => {
   if (name === 'react/jsx-runtime') {
     return { jsx: (type, props) => ({ $$el: true, type, props: props ?? {}, children: [] }) }
   }
-  if (name === '@deepseek-ai/dsh-client-ui-primitives') {
+  if (name === '@deepseek-ai/dsh-client-ui-primitives/client') {
     return {
       writeClipboard: async () => false,
       Toast: function Toast() { return null },
