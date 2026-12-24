@@ -5,8 +5,8 @@
  *   1. 读/写自动压缩阈值。阈值**按「对话预设」分开**：面板上拖滑条写的是当前会话所在预设的
  *      值，落在 `dsh-native-pack.prefs.json` 边车文件里（见 `compact/prefs.js`），立即生效、不重启插件；
  *      设置面板里那一栏 `auto-compact.Config.threshold` 则是「没单独设过的预设」用的默认值；
- *   2. 报当前会话的上下文占用（直接读 `tokenMeter.contextPressure` 的持久投影，
- *      重挂/重启后也能回填，不再自己从会话事件里攒）；
+ *   2. 报当前会话的上下文占用（读 `tokenMeter.measure(session).totalTokens` 的「下一次请求」
+ *      口径，重挂/重启后也能回填，不再自己从会话事件里攒）；
  *   3. 报这个会话压缩过几次（持久投影 `compactPanel.compactions`，含手动 /compact、
  *      官方兜底与 goal 期间的所有成功压缩；工具结果裁剪不算）；
  *   4. 「立即压缩」= 走官方命令 `ctx.commands.execute(agent, '/compact')`，
@@ -25,15 +25,17 @@
  * "resolves from multiple active Loader sources"）。之前的四行全是子路径，
  * client.js 从没进过 `__DSH_BOOT__`，面板一直是 coding-next preset 里那份旧副本。
  *
- * 三个路由都是 POST + 同源环回校验，失败一律 `{ ok: false, message }`。
+ * 路由都是 POST；准入交给 0.3.0 WebServer 的 `auth: 'required'`（在 handler 之前经
+ * `webserver/authorize` 校验来源与凭据，并把 Peer 传进来），插件再补一道同源环回校验。
+ * 失败一律 `{ ok: false, message }`。
  */
-import { clearThreshold, presetIdOf, readThreshold, saveThreshold } from './compact/prefs.js'
+import { clearThreshold, findSettingsRow, presetIdOf, readThreshold, saveThreshold } from './compact/prefs.js'
 
 export const name = 'compact-control'
 
 /** 需要的服务：web 服务器（挂路由）、agent 表、命令执行器、工具表（探 bili 的 compress）、
  * 设置、token-meter（占用读数）、session 投影（压缩计次）。 */
-export const inject = ['agents', 'commands', 'webServer', 'tools', 'settings', 'tokenMeter', 'sessionProjections', 'connection']
+export const inject = ['agents', 'commands', 'webServer', 'tools', 'settings', 'tokenMeter', 'sessionProjections']
 
 /** 自动压缩那一行的 entry id（settings 的 ns 就是入口 id）。 */
 const SELF = 'auto-compact'
@@ -130,9 +132,6 @@ async function runCompactCommand(ctx, agent) {
 /** 摘要请求的安全上限（占窗口比例）。 */
 const SUMMARY_INPUT_LIMIT = 0.9
 
-/** 摘要请求里的工具定义按字符/3.5 粗估 token（与插件其余估算同一口径）。 */
-const CHARS_PER_TOKEN = 3.5
-
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'])
 
 /**
@@ -178,6 +177,12 @@ export const compactionCountDefinition = {
   stateSchema: countStateSchema,
   init: () => ({ total: 0, failed: 0, lastAt: 0 }),
   apply(state, event) {
+    // Codex keeps its reduced history on the thread. No DSH history ranges
+    // are shadowed, so only the successful command outcome is counted here.
+    if (event?.type === 'command/done' && event.data?.kind === 'success'
+      && event.data.text?.startsWith('Codex 已压缩当前线程')) {
+      return { ...state, total: state.total + 1, lastAt: event.time ?? state.lastAt }
+    }
     if (event?.type !== 'compaction/end') return state
     const failed = event.data?.error !== undefined
     if (failed) return { ...state, failed: state.failed + 1 }
@@ -190,15 +195,31 @@ export const compactionCountDefinition = {
   }
 }
 
-/** 每个会话的上下文占用：`{ usedTokens, contextWindow }`，直接来自 token-meter 投影。 */
+/**
+ * 每个会话的上下文占用：`{ usedTokens, contextWindow }`。
+ *
+ * `usedTokens` 用「下一次请求」的口径：优先 `contextPressure().projectedTokens`（若宿主提供），
+ * 否则 `tokenMeter.measure(session).totalTokens`；不再用上一次 provider 采样的
+ * `pressureTokens` —— 它看不到采样后的新增消息，也看不到刚发生的压缩，压缩后仍会报旧的高压值。
+ * 只有在没有 `measure` 的旧宿主上才退回 `pressureTokens`。
+ */
 function pressureOf(ctx, session) {
   try {
-    const pressure = ctx.get('tokenMeter')?.contextPressure?.(session)
-    const used = pressure?.pressureTokens
+    const meter = ctx.get('tokenMeter')
+    const pressure = meter?.contextPressure?.(session)
     const window = pressure?.contextWindow
-    if (Number.isFinite(used) && used >= 0 && Number.isInteger(window) && window > 0) {
-      return { usedTokens: used, contextWindow: window }
+    if (!Number.isInteger(window) || window <= 0) return undefined
+    let used = pressure?.projectedTokens
+    if (!Number.isFinite(used)) {
+      try {
+        const measured = meter?.measure?.(session)?.totalTokens
+        if (Number.isFinite(measured)) used = measured
+      } catch {
+        // measure 不可用：退回旧口径（见上）。
+      }
     }
+    if (!Number.isFinite(used)) used = pressure?.pressureTokens
+    if (Number.isFinite(used) && used >= 0) return { usedTokens: used, contextWindow: window }
   } catch {
     // token-meter 还没就绪：当作没有读数。
   }
@@ -209,29 +230,36 @@ function pressureOf(ctx, session) {
  * 估算官方 `/compact` 的摘要请求有多大。
  *
  * 摘要请求 = 当前原始 surface（含系统消息与全部历史消息）+ 压缩指令 + 当前工具定义。
- * surface 的 token 由 token-meter 的 estimate 给出；工具定义按字符粗估。
+ * token-meter 的 `measure().totalTokens` 已包含按官方口径（`ceil(JSON/4)+4`）估算的工具定义，
+ * 也是「下一次请求」的口径，所以**不要**再把 `requestHeader().tools` 加一遍：那会把工具定义
+ * 算两次，把接近 90% 窗口的合法摘要误拒为「必然溢出」。
+ * `toolTokens` 只用于提示文案，单独按官方估算口径展示，不参与 `tokens` 求和。
  * 不读已弃用的 `session.eventAt`。
  *
  * @param ctx profile 级上下文
  * @param session 目标会话
- * @returns {{ messages: number, surfaceTokens: number, toolTokens: number, tokens: number }}
+ * @returns {{ messages: number, toolTokens: number, tokens: number }}
  */
 function summaryInputEstimate(ctx, session) {
-  let surfaceTokens = 0
+  let totalTokens = 0
   try {
-    surfaceTokens = ctx.get('tokenMeter')?.measure?.(session)?.totalTokens ?? 0
+    const measured = ctx.get('tokenMeter')?.measure?.(session)?.totalTokens
+    if (Number.isFinite(measured) && measured >= 0) totalTokens = measured
   } catch {
-    surfaceTokens = 0
+    totalTokens = 0
   }
-  let toolChars = 0
+  let toolTokens = 0
   try {
-    toolChars = JSON.stringify(session.requestHeader()?.tools ?? null).length
+    const tools = session.requestHeader()?.tools
+    if (Array.isArray(tools) && tools.length > 0) {
+      // 与 dsh-token-meter/src/estimate.ts 的 estimateToolsTokens 同口径（仅用于展示）。
+      toolTokens = Math.ceil(JSON.stringify(tools).length / 4) + 4
+    }
   } catch {
-    toolChars = 0
+    toolTokens = 0
   }
-  const toolTokens = Math.ceil(toolChars / CHARS_PER_TOKEN)
   const messages = session.surface?.nodes?.length ?? 0
-  return { messages, surfaceTokens, toolTokens, tokens: surfaceTokens + toolTokens }
+  return { messages, toolTokens, tokens: totalTokens }
 }
 
 /** 中文数量级，用于提示文案。 */
@@ -290,7 +318,23 @@ function hostnameOf(authority) {
   return (colon === -1 ? value : value.slice(0, colon)).toLowerCase()
 }
 
-/** @param {import('node:http').IncomingMessage} request @returns {boolean} */
+/**
+ * 第二道栅栏：只收环回来源、环回 Host、同源 Origin 的请求。
+ *
+ * 第一道（来源 + 登录态校验）由 0.3.0 WebServer 在 handler 之前完成：路由声明
+ * `auth: 'required'` 后，`webserver/authorize` 会做 Host/Origin 校验与凭据验证，
+ * 并把通过认证的 Peer 作为 handler 的第三个参数传进来。
+ *
+ * **不要在 handler 里再调用 `connection.admit(request)`。** 插件上下文里的
+ * `connection` 是 Cordis 的上下文代理，`admit()` 内部会读 `this.authentication`
+ * （嵌套服务 `connection.authentication`）；本插件没有、也不该为了二次准入去 inject 它。
+ * 从 handler 调用时 Cordis 会抛 `cannot get property "connection.authentication" without inject`，
+ * 被旧代码的 catch 统一当成 403，于是所有路由（连 `compact/state`）在 rc.4 上都被误拒。
+ * 只有没有拿到 Peer 的旧宿主才退回这道环回校验。
+ *
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {boolean}
+ */
 function isTrusted(request) {
   if (!LOOPBACK_HOSTS.has(String(request.socket?.remoteAddress))) return false
   const host = request.headers.host
@@ -304,34 +348,6 @@ function isTrusted(request) {
     }
   }
   return true
-}
-
-/**
- * 宿主准入：`connection.admit(req)` 是 DSH 自己的 Host/Origin 校验加上浏览器登录态校验
- * （0.3.0 起取代已移除的 `requestRejection`），官方 open-in-app 的每条路由都先问它一次。
- * 返回 `undefined` 表示放行，返回数字就是该回的状态码。旧版宿主上这个服务可能只有
- * `requestRejection`，那就退回它；两者都没有时退回下面的 `isTrusted`，不让插件变成装不上。
- *
- * @param {unknown} connection
- * @param {import('node:http').IncomingMessage} request
- * @returns {number | undefined}
- */
-function hostRejection(connection, request) {
-  if (!connection || typeof connection !== 'object') return undefined
-  if (typeof connection.admit === 'function') {
-    try {
-      const admission = connection.admit(request)
-      return typeof admission?.rejection === 'number' ? admission.rejection : undefined
-    } catch {
-      return 403
-    }
-  }
-  if (typeof connection.requestRejection !== 'function') return undefined
-  try {
-    return connection.requestRejection(request)
-  } catch {
-    return 403
-  }
 }
 
 function writeJson(response, status, body) {
@@ -384,13 +400,13 @@ function hasCompressTool(tools) {
   }
 }
 
-/** settings 里 auto-compact 那一行；没有这一行说明自动压缩插件没挂上。 */
+/**
+ * settings 里 auto-compact 那一行；没有这一行说明自动压缩插件没挂上。
+ * 0.3.0 的 `describe()` 用 Loader 的 live id 作 `ns`（bundle 引入时是 `include:auto-compact`），
+ * 所以不能只按裸 id 精确匹配（见 `findSettingsRow`）。
+ */
 function thresholdRow(settings) {
-  try {
-    return settings?.describe?.().find((entry) => entry.ns === SELF)
-  } catch {
-    return undefined
-  }
+  return findSettingsRow(settings, SELF)
 }
 
 /** 默认阈值（没给某个预设单独设过时用它）：设置面板里的值，缺省时退回 0.35。 */
@@ -494,13 +510,12 @@ export function apply(ctx) {
     }
   }
 
-  ctx.inject(['webServer', 'agents', 'commands', 'tools', 'settings', 'tokenMeter', 'connection'], (scoped) => {
+  ctx.inject(['webServer', 'agents', 'commands', 'tools', 'settings', 'tokenMeter'], (scoped) => {
     const webServer = scoped.webServer
     const agents = scoped.agents
     const commands = scoped.commands
     const tools = scoped.tools
     const settings = scoped.settings
-    const connection = scoped.connection
     if (webServer === undefined || agents === undefined || commands === undefined) return
 
     const agentOf = (sessionId) => {
@@ -516,6 +531,7 @@ export function apply(ctx) {
      * @returns 拒绝用的 payload；undefined 表示可以执行
      */
     const precheck = async (agent) => {
+      if (agent.model?.current?.()?.provider === 'codex-local') return undefined
       const contextWindow = await windowOf(ctx, agent)
       if (contextWindow === undefined) return undefined
       let estimate
@@ -753,8 +769,15 @@ export function apply(ctx) {
       webServer.register({
         kind: 'exact',
         path: `${ROUTES}/compact/${path}`,
-        handler: async (request, response) => {
-          if (hostRejection(connection, request) !== undefined) {
+        // 0.3.0 的 WebRoute.auth 默认就是 required，这里显式写出来：本插件的入口只该在
+        // WebServer 已完成来源+凭据准入、并把 owner Peer 传进来之后才运行。
+        auth: 'required',
+        handler: async (request, response, peer) => {
+          // 宿主已经认证过这个请求（webserver/authorize -> connection.admit），别再自己
+          // 调 connection.admit(request)：那会从本插件上下文读嵌套的 connection.authentication，
+          // 因未 inject 而抛错，被误判成 403 forbidden（见 isTrusted 上方说明）。
+          // 有 Peer 时必须属于 owner；没有 Peer 只可能是尚未做路由认证的旧宿主，退回环回校验。
+          if (peer !== undefined && peer?.principal?.kind !== 'owner') {
             writeJson(response, 403, { ok: false, message: 'forbidden' })
             return
           }

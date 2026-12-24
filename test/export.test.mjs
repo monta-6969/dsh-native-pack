@@ -19,7 +19,7 @@ function makeOutDir() {
  * the tests steer it per attachment id: either the bytes to hand back, or the
  * error to throw.
  */
-function boot({ outDir, retentionDays, events = [], readImage } = {}) {
+function boot({ outDir, retentionDays, events = [], readImage, readSession, loadMarkdownFormatter } = {}) {
   const routes = new Map()
   const ctx = {
     connection: {
@@ -31,12 +31,16 @@ function boot({ outDir, retentionDays, events = [], readImage } = {}) {
       },
     },
     get(name) {
-      if (name === 'sessionQuery') return { readSession: async () => ({ events }) }
+      if (name === 'sessionQuery') {
+        return { readSession: readSession ?? (async () => ({ events })) }
+      }
       if (name === 'attachments') return { readImage }
       return undefined
     },
   }
-  apply(ctx, { outDir, retentionDays })
+  // Only the new snapshot path receives the seam; every existing test leaves it
+  // unset, so plain Node exercises the legacy browser-transcript fallback.
+  apply(ctx, { outDir, retentionDays }, loadMarkdownFormatter === undefined ? {} : { loadMarkdownFormatter })
   return routes
 }
 
@@ -65,6 +69,23 @@ function imageEvent(attachmentId, { name = 'shot.png', width = 10, height = 10, 
       },
     },
   }
+}
+
+/**
+ * A minimal stand-in for the shipped formatter: one image label per image
+ * block, in event order, with the same label shape the real formatter prints.
+ */
+function formatterOf(events) {
+  const labels = []
+  for (const event of events) {
+    if (event?.type !== 'assistant/message' || event.surfaceOp !== 'append') continue
+    for (const block of event.data?.message?.content ?? []) {
+      if (block?.type !== 'image') continue
+      const ref = block.attachment
+      labels.push(`[Image: ${ref.name} (${ref.width}×${ref.height}, ${ref.bytes} bytes)]`)
+    }
+  }
+  return `# Fresh snapshot\n\n${labels.join('\n\n')}\n`
 }
 
 /** Drive the one registered route. */
@@ -231,11 +252,15 @@ test('images: a missing attachment service never fails the export', async () => 
   assert.equal(fs.readFileSync(path.join(outDir, 'session-z', 'transcript.md'), 'utf8'), 'hello\n')
 })
 
-test('route: an empty transcript or a missing Session id is refused', async () => {
+test('route: a missing Session id is refused; an empty legacy transcript is reported unavailable', async () => {
   const outDir = makeOutDir()
   const routes = boot({ outDir, retentionDays: 3, events: [] })
   assert.equal((await exportVia(routes, { sessionId: '', markdown: 'x' })).status, 400)
-  assert.equal((await exportVia(routes, { sessionId: 's', markdown: '' })).status, 400)
+  // Without a Host formatter and without a transcript there is nothing to
+  // export; the machine code is what lets the Client retry the legacy flow.
+  const unavailable = await exportVia(routes, { sessionId: 's', markdown: '' })
+  assert.equal(unavailable.status, 501)
+  assert.equal(unavailable.body.code, 'markdown-formatter-unavailable')
 })
 
 test('route: a session id of ".." cannot write outside the export root', async () => {
@@ -323,4 +348,130 @@ test('export: the output directory carries the ownership marker', async () => {
   assert.equal(result.status, 200)
   const marker = JSON.parse(fs.readFileSync(path.join(result.body.path, '.session-path-export.json'), 'utf8'))
   assert.equal(marker.sessionId, 'session-marker')
+})
+
+test('snapshot: the Host formats the transcript and collects references from ONE readSession snapshot', async () => {
+  const outDir = makeOutDir()
+  const snapshotEvents = [imageEvent('att-fresh', { name: 'fresh.png' })]
+  let reads = 0
+  let formatterSaw
+  const routes = boot({
+    outDir,
+    retentionDays: 3,
+    readSession: async () => {
+      reads += 1
+      return { events: snapshotEvents }
+    },
+    readImage: async (ref) => ({ data: Buffer.from(ref.attachmentId) }),
+    loadMarkdownFormatter: async () => (events) => {
+      formatterSaw = events
+      return formatterOf(events)
+    },
+  })
+
+  // The new contract: the Client sends only the Session id. No browser-side
+  // markdown GET is needed and the Host owns the single snapshot.
+  const result = await exportVia(routes, { sessionId: 'session-snapshot' })
+  assert.equal(result.status, 200)
+  assert.equal(reads, 1, 'one readSession supplies both the text and the reference queue')
+  assert.equal(formatterSaw, snapshotEvents, 'the formatter receives exactly that snapshot')
+  const text = fs.readFileSync(path.join(outDir, 'session-snapshot', 'transcript.md'), 'utf8')
+  assert.equal(text, '# Fresh snapshot\n\n![fresh.png](media/att-fresh.png)\n')
+  assert.equal(result.body.media, 1)
+})
+
+test('snapshot: a stale browser transcript is ignored when the Host can format the Session itself', async () => {
+  const outDir = makeOutDir()
+  const snapshotEvents = [imageEvent('att-fresh', { name: 'fresh.png' })]
+  const routes = boot({
+    outDir,
+    retentionDays: 3,
+    events: snapshotEvents,
+    readImage: async (ref) => ({ data: Buffer.from(ref.attachmentId) }),
+    loadMarkdownFormatter: async () => formatterOf,
+  })
+
+  // This is the split-source situation: text captured from an earlier snapshot
+  // (old image name, old body), references read from the current one. The Host
+  // must discard the stale text once it has read the Session itself.
+  const stale = '# Stale\n\nSTALE-BROWSER-TRANSCRIPT\n\n[Image: old.png (10×10, 100 bytes)]\n'
+  const result = await exportVia(routes, { sessionId: 'session-stale', markdown: stale })
+  assert.equal(result.status, 200)
+  const text = fs.readFileSync(path.join(outDir, 'session-stale', 'transcript.md'), 'utf8')
+  assert.equal(text, '# Fresh snapshot\n\n![fresh.png](media/att-fresh.png)\n')
+  assert.equal(text.includes('STALE-BROWSER-TRANSCRIPT'), false)
+  assert.equal(result.body.media, 1)
+})
+
+test('snapshot: an unavailable formatter reports its machine code and the legacy transcript still works', async () => {
+  const outDir = makeOutDir()
+  const events = [imageEvent('att-legacy', { name: 'legacy.png' })]
+  const routes = boot({
+    outDir,
+    retentionDays: 3,
+    events,
+    readImage: async (ref) => ({ data: Buffer.from(ref.attachmentId) }),
+    loadMarkdownFormatter: async () => { throw new Error('formatter package is not installed') },
+  })
+
+  const unavailable = await exportVia(routes, { sessionId: 'session-legacy' })
+  assert.equal(unavailable.status, 501)
+  assert.equal(unavailable.body.code, 'markdown-formatter-unavailable')
+  assert.equal(fs.existsSync(path.join(outDir, 'session-legacy')), false, 'no half-written export for a refused request')
+
+  const label = '[Image: legacy.png (10×10, 100 bytes)]'
+  const legacy = await exportVia(routes, { sessionId: 'session-legacy', markdown: `${label}\n` })
+  assert.equal(legacy.status, 200, 'the Client retry with its own transcript is accepted')
+  const text = fs.readFileSync(path.join(outDir, 'session-legacy', 'transcript.md'), 'utf8')
+  assert.equal(text, '![legacy.png](media/att-legacy.png)\n')
+})
+
+test('images: a stale transcript with more label occurrences than the snapshot never reuses the last file', async () => {
+  const outDir = makeOutDir()
+  const events = [imageEvent('att-only')]
+  const routes = boot({
+    outDir,
+    retentionDays: 3,
+    events,
+    readImage: async (ref) => ({ data: Buffer.from(ref.attachmentId) }),
+  })
+
+  // The transcript has two occurrences, the snapshot only one attachment. The
+  // old queue kept its last slot and pointed both occurrences at one file; the
+  // surplus occurrence must stay text instead.
+  const label = '[Image: shot.png (10×10, 100 bytes)]'
+  const result = await exportVia(routes, { sessionId: 'session-surplus', markdown: `${label}\n\n${label}\n` })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.media, 1)
+  const text = fs.readFileSync(path.join(outDir, 'session-surplus', 'transcript.md'), 'utf8')
+  assert.equal(text, '![shot.png](media/att-only.png)\n\n[Image: shot.png (10×10, 100 bytes)]\n')
+})
+
+test('images: attachment names containing "]" or "\\" are escaped again in the link alt text', async () => {
+  const outDir = makeOutDir()
+  const events = [
+    imageEvent('att-bracket', { name: 'a]b.png' }),
+    imageEvent('att-slash', { name: 'tail\\.png' }),
+  ]
+  const routes = boot({
+    outDir,
+    retentionDays: 3,
+    events,
+    readImage: async (ref) => ({ data: Buffer.from(ref.attachmentId) }),
+  })
+
+  // These are the labels the shipped labelName() prints for those file names.
+  const markdown = [
+    '[Image: a\\]b.png (10×10, 100 bytes)]',
+    '[Image: tail\\.png (10×10, 100 bytes)]',
+    '',
+  ].join('\n')
+  const result = await exportVia(routes, { sessionId: 'session-alt', markdown })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.media, 2)
+  const text = fs.readFileSync(path.join(outDir, 'session-alt', 'transcript.md'), 'utf8')
+  // De-escaped alt text closes the link label early (old) or loses its literal
+  // backslash; the rewritten links must escape both characters again.
+  assert.ok(text.includes('![a\\]b.png](media/att-bracket.png)'), text)
+  assert.ok(text.includes('![tail\\\\.png](media/att-slash.png)'), text)
 })

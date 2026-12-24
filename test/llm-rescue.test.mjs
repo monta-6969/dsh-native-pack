@@ -173,6 +173,71 @@ test('apply：新选择没写 reasoningEffort 时清掉旧 effort，不残留旧
   assert.equal('reasoningEffort' in seen[0], false)
 })
 
+test('apply：缺失 provider 落到显式 fallback 时不残留旧 reasoningEffort', async () => {
+  const seen = []
+  const h = harness({
+    providers: ['zhipu-glm'],
+    models: { 'zhipu-glm': ['glm-5.4'] },
+    agents: { get: () => undefined },
+    respond: async function* (options) {
+      seen.push(options)
+      yield { type: 'text-delta', text: 'ok' }
+    },
+  })
+  apply(h.ctx, { fallbacks: { commandcode: { provider: 'zhipu-glm', model: 'glm-5.4' } } })
+  await tick()
+  await collect(
+    h.ctx.llm.stream({
+      provider: 'commandcode',
+      model: 'deepseek/deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      sessionId: 's-unknown',
+      messages: [],
+    }),
+  )
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].provider, 'zhipu-glm')
+  assert.equal(seen[0].model, 'glm-5.4')
+  // chooseRoute 的结果没有 reasoningEffort 键：旧 provider 的 'max' 不能带过去，
+  // 否则目标模型不认这个档位时 resolveCallWithInfo 会抛 UNSUPPORTED_REASONING_EFFORT。
+  assert.equal('reasoningEffort' in seen[0], false)
+})
+
+test('apply：首块 NO_ADAPTER 改投兜底时清掉旧 reasoningEffort', async () => {
+  const seen = []
+  const h = harness({
+    providers: ['dsh-opencode-go', 'deepseek-account'],
+    models: {
+      'dsh-opencode-go': ['deepseek-v4.1-flash'],
+      'deepseek-account': ['deepseek-account-model'],
+    },
+    agents: { get: () => undefined },
+    respond: async function* (options) {
+      seen.push(options)
+      if (options.provider === 'dsh-opencode-go') {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'NO_ADAPTER', message: 'disabled' } } }
+        return
+      }
+      yield { type: 'text-delta', text: 'fallback' }
+    },
+  })
+  apply(h.ctx, {})
+  await tick()
+  const chunks = await collect(
+    h.ctx.llm.stream({
+      provider: 'dsh-opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      sessionId: 's1',
+    }),
+  )
+  assert.deepEqual(seen.map((options) => options.provider), ['dsh-opencode-go', 'deepseek-account'])
+  assert.equal(seen[0].reasoningEffort, 'max', '原请求（第一次尝试）不被原地修改')
+  assert.equal(seen[1].model, 'deepseek-account-model')
+  assert.equal('reasoningEffort' in seen[1], false, '兜底请求不携带旧 provider 的 effort')
+  assert.deepEqual(chunks, [{ type: 'text-delta', text: 'fallback' }])
+})
+
 test('apply：没有会话选择时退回同名模型；模型目录尚未加载也能工作', async () => {
   const seen = []
   const h = harness({

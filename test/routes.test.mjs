@@ -20,19 +20,34 @@ const check = (name, condition, detail = '') => {
 
 // ---- 假宿主 ----
 const DEFAULT = 0.27
+/** 假的旧 provider 采样：始终停在 178,000，用来证明 state 不读这个滞后值。 */
+const STALE_PRESSURE = 178000
+/** 当前“下一请求”占用；只有列在这里的会话才有 measure().totalTokens。 */
+const measuredTotals = new Map([
+  ['s-cordis', 93104],
+  ['s-near', 900000],
+  ['s-over', 900001],
+])
+/** 32 个工具不太好造，用一个 36k 字符的工具描述近似：旧代码会额外加 ~10.3k token。 */
+const bigTools = [{ name: 't', description: 'x'.repeat(36000) }]
 const sessions = {
   cordis: { id: 's-cordis', presetId: 'cordis' },
   plain: { id: 's-plain', presetId: null },
+  near: { id: 's-near', presetId: null, surface: { nodes: [1, 2, 3] }, requestHeader: () => ({ tools: bigTools }) },
+  over: { id: 's-over', presetId: null, surface: { nodes: [1, 2, 3] }, requestHeader: () => ({ tools: bigTools }) },
 }
 const agents = {
   's-cordis': { status: 'idle', session: sessions.cordis },
   's-plain': { status: 'idle', session: sessions.plain },
   's-busy': { status: 'running', session: { id: 's-busy', presetId: 'cordis' } },
+  's-near': { status: 'idle', session: sessions.near },
+  's-over': { status: 'idle', session: sessions.over },
 }
 const countState = { total: 3, failed: 1, lastAt: 1700000000000 }
 const routes = new Map()
+/** 记录每条路由声明的宿主 auth 策略（新代码必须显式写 required）。 */
+const routeAuth = new Map()
 const disposers = []
-const rejection = { value: undefined }
 /** agent/status 的监听器（排队压缩靠它落地）。 */
 const statusListeners = []
 const executed = []
@@ -59,7 +74,14 @@ const ctx = {
         list: async () => [{ id: 'cordis', name: '编码' }]
       }
     if (name === 'tokenMeter')
-      return { contextPressure: () => ({ pressureTokens: 178000, contextWindow: 1000000 }) }
+      return {
+        // rc.4 的真实 contextPressure() 只给最近一次 provider 采样；刻意与 measure 不同。
+        contextPressure: () => ({ pressureTokens: STALE_PRESSURE, contextWindow: 1000000 }),
+        measure: (session) => {
+          const totalTokens = measuredTotals.get(session?.id)
+          return totalTokens === undefined ? undefined : { totalTokens }
+        }
+      }
     if (name === 'configEditor') return { entries: () => [] }
     if (name === 'llm') return { resolveModelInfo: async () => ({ context: { contextWindow: 1000000 } }) }
     if (name === 'settings') return { describe: () => [{ ns: 'auto-compact', value: { threshold: DEFAULT } }] }
@@ -70,16 +92,19 @@ const ctx = {
   inject(_names, callback) {
     const scoped = {
       webServer: {
-        register: ({ path, handler }) => {
+        register: ({ path, handler, auth }) => {
           routes.set(path, handler)
-          return () => routes.delete(path)
+          routeAuth.set(path, auth)
+          return () => { routes.delete(path); routeAuth.delete(path) }
         }
       },
       agents: { get: (id) => agents[id] },
       commands: commandService,
       tools: { get: () => undefined },
       settings: { describe: () => [{ ns: 'auto-compact', value: { threshold: DEFAULT } }] },
-      connection: { requestRejection: () => rejection.value },
+      // 0.3.0-rc.4 的真实行为：在没 inject connection.authentication 的插件上下文里
+      // 调 connection.admit() 会抛 Cordis 的 inject 错。路由不该再调它。
+      connection: { admit: () => { throw new Error('cannot get property "connection.authentication" without inject') } },
       on: () => () => {}
     }
     scoped.effect = (factory) => { disposers.push(factory()) }
@@ -115,7 +140,8 @@ const makeResponse = () => {
 }
 const callRoute = async (route, body, options) => {
   const response = makeResponse()
-  await routes.get(`/api/coding-next/compact/${route}`)(makeRequest(body, options), response)
+  // 0.3.0 的 handler 第三个参数是 webserver/authorize 选定的 Peer；默认模拟旧宿主（不传）。
+  await routes.get(`/api/coding-next/compact/${route}`)(makeRequest(body, options), response, options?.peer)
   return { status: response.status, payload: response.body }
 }
 
@@ -131,7 +157,11 @@ resetPrefs()
   check('1.6 presetThreshold 缺省', payload.presetThreshold === undefined)
   check('1.7 计次来自投影', payload.compactCount === 3 && payload.compactFailed === 1)
   check('1.8 lastCompactAt', payload.lastCompactAt === 1700000000000)
-  check('1.9 占用读数', payload.usedTokens === 178000 && payload.contextWindow === 1000000)
+  check(
+    '1.9 占用读数用「下一次请求」口径（measure 93,104），不是滞后的采样 178,000',
+    payload.usedTokens === 93104 && payload.contextWindow === 1000000,
+    `usedTokens=${payload.usedTokens}`,
+  )
   check('1.10 idle → compactable', payload.compactable === true && payload.busy === false)
 }
 
@@ -198,10 +228,15 @@ resetPrefs()
   check('5.9 跨源 Origin → 403', foreignOrigin.status === 403)
   const foreignHost = await callRoute('state', { sessionId: 's-cordis' }, { host: 'evil.example:54581' })
   check('5.10 非回环 Host → 403', foreignHost.status === 403)
-  rejection.value = 401
-  const rejected = await callRoute('state', { sessionId: 's-cordis' })
-  check('5.11 connection 拒绝 → 403', rejected.status === 403, JSON.stringify(rejected))
-  rejection.value = undefined
+  const nonOwner = await callRoute('state', { sessionId: 's-cordis' }, { peer: { principal: { kind: 'limited' } } })
+  check('5.11 非 owner Peer → 403', nonOwner.status === 403, JSON.stringify(nonOwner))
+  const owner = await callRoute('state', { sessionId: 's-cordis' }, { peer: { principal: { kind: 'owner' } } })
+  check('5.12 已由宿主准入的 owner Peer 正常放行', owner.status === 200 && owner.payload.ok === true, JSON.stringify(owner.payload))
+  check(
+    '5.13 每个入口都声明宿主 auth: required',
+    routeAuth.size === 5 && [...routeAuth.values()].every((value) => value === 'required'),
+    JSON.stringify([...routeAuth.entries()])
+  )
 }
 
 // ---- 归档会话 ----
@@ -301,6 +336,27 @@ resetPrefs()
   check('14.5 真的执行了一次', executed.length === before + 1, JSON.stringify(executed))
   delete commandService.list
 }
+// ---- F3：摘要预检不要把工具定义算两遍（tokens 已是含工具的 measure().totalTokens）----
+{
+  const near = await callRoute('run', { sessionId: 's-near' })
+  check(
+    '15.1 恰在 90% 上限（900,000）且工具已含在 measure 内 → 不误拒为 too-large',
+    near.payload.ok === true,
+    JSON.stringify(near.payload),
+  )
+  const over = await callRoute('run', { sessionId: 's-over' })
+  check(
+    '15.2 真正超过 90%（900,001）→ 仍拒绝为 too-large',
+    over.payload.ok === false && over.payload.kind === 'too-large',
+    JSON.stringify(over.payload),
+  )
+  check(
+    '15.3 拒绝文案保留工具定义说明（仅展示，不参与 tokens 求和）',
+    /其中工具定义约/.test(over.payload.message ?? ''),
+    String(over.payload.message),
+  )
+}
+
 // ---- 卸载 ----
 {
   check('8.1 卸载函数已注册', disposers.length === 1)

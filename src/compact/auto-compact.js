@@ -21,9 +21,12 @@
  * 面板改阈值走 /api/coding-next/compact/threshold：默认写边车文件（只影响当前预设），
  * 设置面板里那一栏仍是「没有单独设过的预设」用的默认值。
  *
- * 占用怎么算（2026-11 DSH 升级后的口径）：直接读 `ctx.tokenMeter.contextPressure(session)`，
- * 也就是 token-meter 的持久投影（分子 = 最近一次 assistant 消息的 input+cacheRead+cacheWrite，
- * 分母 = 最近一次 `request/context` 的 contextWindow）。**不要**自己从 `session/event` 里攒：
+ * 占用怎么算（2026-12 更正）：分子用 `ctx.tokenMeter.measure(session).totalTokens`，也就是
+ * 「下一次请求」的 prompt 成本——锚定最近一次 provider 采样，再叠加采样之后 surface 的增减，
+ * 已含工具定义。**不要**用 `contextPressure().pressureTokens`：那是最近一次 provider 采样的旧值，
+ * 看不到采样后的新 tool 结果，也看不到刚发生的 compaction（压缩本身不上报 usage）；压缩后它仍
+ * 停在压缩前的高位（实测 27.24% vs 下一次请求 8.88%），会被拿来对刚压小的历史再触发一次。
+ * 分母仍取 `contextPressure().contextWindow`。**不要**自己从 `session/event` 里攒 window：
  * `request/context` 只在 provider/model/contextWindow 变化时写一次（agent-loop），
  * 插件重挂/应用重启后就再也收不到，旧实现因此会一直缺 window、自动压缩形同虚设。
  *
@@ -46,7 +49,7 @@
  */
 import { appendFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { presetIdOf, prefsPath, profileDirectory, readThreshold } from './prefs.js'
+import { findSettingsRow, presetIdOf, prefsPath, profileDirectory, readThreshold } from './prefs.js'
 
 export const name = 'auto-compact'
 
@@ -66,9 +69,6 @@ const RETRY_GROWTH = 1.05
 
 /** 摘要请求的安全上限（占窗口比例）：超过就跳过，官方 /compact 必然溢出。 */
 const SUMMARY_INPUT_LIMIT = 0.9
-
-/** 摘要请求里的工具定义按字符/3.5 粗估 token（与插件其余估算同一口径）。 */
-const CHARS_PER_TOKEN = 3.5
 
 /** append 重入保护的兜底识别。 */
 const REENTRY = /cannot reenter|reenter while/i
@@ -153,12 +153,13 @@ export function apply(ctx, config) {
 
   /** 行配置 / 设置面板里的默认阈值；取不到就退回内置值。 */
   const defaultThreshold = () => {
+    // 0.3.0 的 settings.describe() 用 Loader 的 live id 作 ns（bundle 引入时是
+    // `include:auto-compact`），所以按 findSettingsRow 的前缀兼容规则找，别只认裸 id。
     try {
-      const row = ctx.get('settings')?.describe?.().find((entry) => entry.ns === 'auto-compact')
-      const value = row?.value?.threshold
+      const value = findSettingsRow(ctx.get('settings'), 'auto-compact')?.value?.threshold
       if (Number.isFinite(value) && value > 0 && value <= 1) return value
     } catch {
-      // settings 还没就绪：用行配置。
+      // settings 还没就绪 / 当前上下文拿不到它：用行配置。
     }
     return Number.isFinite(config?.threshold) && config?.threshold > 0 && config?.threshold <= 1
       ? config.threshold
@@ -221,17 +222,35 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 当前占用：直接问 token-meter 的持久投影，重挂/重启后也能回填。
+   * 当前/下一次请求的占用：用 `tokenMeter.measure(session).totalTokens`（下一个请求的 prompt
+   * 成本；锚定最近一次 provider 采样并叠加其后的 surface 差额，已含工具定义）。
+   *
+   * 不要用 `contextPressure().pressureTokens`：那是「上一次 provider 采样」的 prompt 大小，
+   * 看不到采样后的新 tool 结果，也看不到刚发生的 compaction（压缩本身不上报 usage）。
+   * 实测压缩刚结束时它仍停在 285584（27.24%），而下一请求只需 93104（8.88%）；拿旧值判定
+   * 会在外部压缩清掉锚点后再对刚压小的历史触发一次。若宿主将来在 `contextPressure()` 里
+   * 提供 `projectedTokens`，优先用它；否则用 `measure()`；两者都拿不到才退回旧的 `pressureTokens`
+   * （仅兼容没有 `measure` 的旧宿主）。分母仍取 `contextPressure().contextWindow`。
    * @param session
    * @returns {{ pressure: number, window: number, ratio: number } | undefined}
    */
   const measureOf = (session) => {
     try {
-      const pressure = ctx.get('tokenMeter')?.contextPressure?.(session)
-      const used = pressure?.pressureTokens
+      const meter = ctx.get('tokenMeter')
+      const pressure = meter?.contextPressure?.(session)
       const window = pressure?.contextWindow
-      if (!Number.isFinite(used) || used <= 0) return undefined
       if (!Number.isInteger(window) || window <= 0) return undefined
+      let used = pressure?.projectedTokens
+      if (!Number.isFinite(used)) {
+        try {
+          const measured = meter?.measure?.(session)?.totalTokens
+          if (Number.isFinite(measured)) used = measured
+        } catch {
+          // measure 不可用：退回旧口径（见上）。
+        }
+      }
+      if (!Number.isFinite(used)) used = pressure?.pressureTokens
+      if (!Number.isFinite(used) || used <= 0) return undefined
       return { pressure: used, window, ratio: used / window }
     } catch {
       return undefined
@@ -260,24 +279,22 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 估算官方 /compact 的摘要请求是否必然溢出：原始 surface + 工具定义 > 窗口 90% 就跳过。
+   * 估算官方 /compact 的摘要请求是否必然溢出：`measure().totalTokens` 已经包含按官方口径
+   * （`ceil(JSON/4)+4`）估算的工具定义，超过窗口 90% 才跳过。**不要**再把
+   * `requestHeader().tools` 额外加一遍：那会把工具定义算两次，在 128k 窗口上把误拒带拉宽约
+   * 8 个百分点，在 1M 窗口上也会误拒本可装下的摘要（实测 32 工具 / 35,806 字节 = 8,956 token 已含，
+   * 旧代码又加了 10,231）。
    * 只在高占用时调用（measure 是 O(surface)，token-meter 有增量缓存）。
    * @returns {{ tokens: number, limit: number } | undefined}
    */
   const summaryOverflow = (session, window) => {
-    let surfaceTokens = 0
+    let tokens = 0
     try {
-      surfaceTokens = ctx.get('tokenMeter')?.measure?.(session)?.totalTokens ?? 0
+      const measured = ctx.get('tokenMeter')?.measure?.(session)?.totalTokens
+      if (Number.isFinite(measured)) tokens = measured
     } catch {
       return undefined
     }
-    let toolChars = 0
-    try {
-      toolChars = JSON.stringify(session.requestHeader()?.tools ?? null).length
-    } catch {
-      toolChars = 0
-    }
-    const tokens = surfaceTokens + Math.ceil(toolChars / CHARS_PER_TOKEN)
     const limit = Math.floor(window * SUMMARY_INPUT_LIMIT)
     return tokens > limit ? { tokens, limit } : undefined
   }
@@ -287,6 +304,9 @@ export function apply(ctx, config) {
    * `runMaintenance` 会在这个同步时刻占住空闲，后续唤醒的输入（包括 goal 下一轮）排队等待。
    */
   const attempt = async (agent, state) => {
+    // Codex decides automatic compaction using its live thread, not the
+    // full unpruned DSH transcript. Manual /compact remains available.
+    if (agent?.model?.current?.()?.provider === 'codex-local') return
     if (state.busy) return
     if (agent?.status !== 'idle') return
     const session = agent.session
@@ -453,6 +473,6 @@ export function apply(ctx, config) {
     return () => clearTimeout(healthTimer)
   }, 'auto-compact: health probe')
 
-  log(`mounted: default=${defaultThreshold()} prefs=${prefsPath(ctx)} log=${LOG_PATH}`)
+  log(`mounted: default=${defaultThreshold()} codex-local=native prefs=${prefsPath(ctx)} log=${LOG_PATH}`)
 
 }

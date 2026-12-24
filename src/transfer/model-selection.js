@@ -36,16 +36,33 @@ function routeLabel(route, other) {
 }
 
 /**
- * Build the model-switch notice the shipped implementation appends.
+ * Freeze one message graph, matching the shipped `createUserMessage`.
+ *
+ * The 0.3.0 listener builds its notice with `createUserMessage`, which deep
+ * freezes a detached snapshot before publication. A plain notice would stay
+ * mutable while later pre-step listeners or the loop hold it.
+ * @template T
+ * @param {T} value - freshly built, acyclic message graph.
+ * @returns {T} the same graph, now frozen at every level.
+ */
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  Object.freeze(value)
+  for (const key of Reflect.ownKeys(value)) deepFreeze(value[key])
+  return value
+}
+
+/**
+ * Build the model-switch notice the shipped implementation inserts.
  * @param {{provider: string, model: string}} previous - route of the last request.
  * @param {{provider: string, model: string}} selected - route of this step.
- * @param {() => string} newId - identity factory (the loop freezes the message).
- * @returns {object} a complete user-role message.
+ * @param {() => string} newId - identity factory (the notice is deep-frozen before publication).
+ * @returns {Readonly<object>} a complete, immutable user-role message.
  */
 function modelSwitchNotice(previous, selected, newId) {
   const from = routeLabel(previous, selected)
   const to = routeLabel(selected, previous)
-  return {
+  return deepFreeze({
     id: newId(),
     role: 'user',
     content: [{
@@ -57,18 +74,20 @@ function modelSwitchNotice(previous, selected, newId) {
       form: 'notice',
       summary: boundContextSummary(`${from} → ${to}`),
     },
-  }
+  })
 }
 
 /**
  * Install the model-switch notice in one Agent's unpublished setup scope.
  *
- * Behaviour is copied from the shipped listener: effort-only changes and an
- * empty no-request decision add no notice, and a failure before the header is
- * persisted repeats the notice on the next step.
+ * Behaviour is copied from the shipped 0.3.0 listener: the notice follows the
+ * step's input and precedes the first context snapshot, so it stays adjacent to
+ * the history it describes. Effort-only changes and an empty no-request
+ * decision add no notice, and a failure before the header is persisted repeats
+ * the notice on the next step.
  *
  * @param {object} agentCtx - the selected Agent's scoped context.
- * @param {() => string} newId - identity factory for the appended message.
+ * @param {() => string} newId - identity factory for the notice message.
  * @returns {() => void} the scoped pre-step disposer.
  */
 export function installModelSelection(agentCtx, newId) {
@@ -82,6 +101,13 @@ export function installModelSelection(agentCtx, newId) {
       || (modelSelection.provider === previous.provider && modelSelection.model === previous.model)) {
       return decision
     }
-    return { ...decision, messages: [...decision.messages, modelSwitchNotice(previous, modelSelection, newId)] }
+    const admitted = decision.messages
+    // Context snapshots (runtime, time, tmux) trail the input; the notice goes before the first one.
+    const snapshot = admitted.findIndex(message => message?.source?.form === 'snapshot')
+    const at = snapshot === -1 ? admitted.length : snapshot
+    return {
+      ...decision,
+      messages: [...admitted.slice(0, at), modelSwitchNotice(previous, modelSelection, newId), ...admitted.slice(at)],
+    }
   }, { prepend: true })
 }

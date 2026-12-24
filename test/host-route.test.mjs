@@ -3,9 +3,9 @@
  * smallest honest stand-ins for the Host services it uses.
  *
  * Every assertion here is about what this plugin promises the browser: the
- * roster it lists, the refusals it makes, and the exact `agents.create` call
- * that carries a conversation. Nothing imports the app, so the test runs in
- * any checkout with `node --test`.
+ * roster it lists, the refusals it makes, and the exact `sessionData.create`
+ * and `agents.createFromData` calls that carry a conversation. Nothing imports
+ * the app, so the test runs in any checkout with `node --test`.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -62,6 +62,9 @@ function host(services) {
 function mount(services) {
   const captured = []
   const { ctx } = host({
+    // Most tests reach creation; pass `sessionData: undefined` to prove the
+    // refusal when the Host composes no such service.
+    sessionData: sessionData(),
     ...services,
     connection: {
       fetch: {
@@ -108,8 +111,12 @@ function presets() {
   }
 }
 
-/** Session-query stand-in over one conversation plus the two refusal cases. */
-function sessionQuery(events = conversation(), header = {}) {
+/**
+ * Session-query stand-in over one conversation plus the two refusal cases.
+ * `persistedEventCount` mimics a cold read: the stored prefix length, below the
+ * length of `events` when the query synthesized an interrupted-turn closer.
+ */
+function sessionQuery(events = conversation(), header = {}, persistedEventCount) {
   const disposed = { count: 0 }
   return {
     disposed,
@@ -123,10 +130,35 @@ function sessionQuery(events = conversation(), header = {}) {
       return {
         source: 'live',
         header: { id: sessionId, cwd: 'D:\\tmp', ...header },
+        ...(persistedEventCount === undefined ? {} : { persistedEventCount }),
         events: chosen,
         cursor: chosen.length - 1,
         [Symbol.dispose]() { disposed.count += 1 },
       }
+    },
+  }
+}
+
+/**
+ * Session-data stand-in that records the creation and returns the writable
+ * data an Agent is then started on. The data mirrors the fields the route
+ * relies on so a test can inspect the seed it handed over.
+ */
+function sessionData() {
+  const created = []
+  return {
+    created,
+    async create(id, meta, options = {}) {
+      const data = {
+        id,
+        header: { id, ...meta },
+        meta,
+        inheritedEventCount: options.inheritedEventCount,
+        seed: options.seed,
+        close: async () => {},
+      }
+      created.push({ id, meta, options, data })
+      return data
     },
   }
 }
@@ -138,15 +170,15 @@ function agents(behaviour = 'accept') {
   return {
     created,
     appended,
-    async create(options) {
+    async createFromData(data, options) {
       if (behaviour === 'throw') throw new Error('agent factory rejected the seed')
-      created.push(options)
+      created.push({ ...options, data, sessionId: data.id })
       return {
         agent: {
-          id: options.sessionId,
+          id: data.id,
           session: {
-            append(type, data) {
-              appended.push({ sessionId: options.sessionId, type, data })
+            append(type, payload) {
+              appended.push({ sessionId: data.id, type, data: payload })
               return []
             },
           },
@@ -242,12 +274,14 @@ test('POST reports a missing source Session and a conversation with no completed
 test('POST carries the exact prefix into the requested mode', async () => {
   const presetService = presets()
   const agentsStub = agents()
+  const dataStub = sessionData()
   const query = sessionQuery()
   const workspaceService = workspaces()
   const defaults = { currentSelection: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) }
   const route = mount({
     agentPresets: presetService,
     agents: agentsStub,
+    sessionData: dataStub,
     sessionQuery: query,
     workspaceRegistry: workspaceService,
     agentDefaultModel: defaults,
@@ -276,21 +310,30 @@ test('POST carries the exact prefix into the requested mode', async () => {
     data: { title: '对话（Cordis）', messageSeqs: [], source: { kind: 'user' } },
   }])
 
+  // The seed and its cut are written through the Session-data service; the
+  // Agent only takes ownership of that already-created data.
+  const [stored] = dataStub.created
+  assert.equal(dataStub.created.length, 1)
+  assert.equal(stored.id, body.sessionId)
+  assert.equal(stored.options.inheritedEventCount, 6)
+  assert.equal(stored.meta.isSeeded, true)
+  assert.equal(stored.meta.agentPreset, 'cordis')
+  assert.equal(stored.meta.cwd, 'D:\\tmp')
+  assert.equal(stored.meta.parentSession, undefined)
+
   const [creation] = agentsStub.created
   assert.equal(agentsStub.created.length, 1)
   assert.equal(creation.sessionId, body.sessionId)
-  assert.equal(creation.inheritedEventCount, 6)
-  assert.equal(creation.meta.isSeeded, true)
-  assert.equal(creation.meta.agentPreset, 'cordis')
-  assert.equal(creation.meta.cwd, 'D:\\tmp')
-  assert.equal(creation.meta.parentSession, undefined)
+  assert.equal(creation.mode, 'create')
+  assert.equal(creation.signal instanceof AbortSignal, true)
 
   // Seed: 0..5 inherited, 6 the inherited-cut marker, nothing after it.
-  assert.deepEqual(creation.seed.map(event => event.seq), creation.seed.map((_, index) => index))
-  assert.equal(creation.seed.length, 7)
-  assert.equal(creation.seed[6].type, 'session/end-seed')
-  assert.deepEqual(creation.seed[6].data, { inherited: true })
-  assert.equal(creation.seed[6].time, conversation()[5].time)
+  const seed = stored.options.seed
+  assert.deepEqual(seed.map(event => event.seq), seed.map((_, index) => index))
+  assert.equal(seed.length, 7)
+  assert.equal(seed[6].type, 'session/end-seed')
+  assert.deepEqual(seed[6].data, { inherited: true })
+  assert.equal(seed[6].time, conversation()[5].time)
 
   // Route fallback is read lazily, exactly like the shipped Session controller.
   assert.equal(creation.agentOptions.provider, 'p')
@@ -306,6 +349,38 @@ test('POST carries the exact prefix into the requested mode', async () => {
 
   assert.deepEqual(workspaceService.attached, [body.sessionId])
   assert.equal(query.disposed.count, 1, 'the observation lease is released')
+})
+
+test('a cold read never inherits the in-memory interrupted closer or its open turn', async () => {
+  // Stored: one completed turn (seqs 0..5), then a second turn opened at seq 6
+  // and left open by a crash. A cold query synthesizes an `interrupted` closer
+  // at seq 7 in memory only, so persistedEventCount stops before it.
+  const stored = [...conversation(), ev('turn/start', { turn: 2 })]
+  const observed = [...stored, ev('turn/end', { turn: 2, reason: { kind: 'interrupted' } })]
+  const dataStub = sessionData()
+  const agentsStub = agents()
+  const route = mount({
+    agentPresets: presets(),
+    agents: agentsStub,
+    sessionData: dataStub,
+    sessionQuery: sessionQuery(observed, {}, stored.length),
+  })
+
+  const response = await route.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.inheritedEvents, 6, 'the cut is the last stored completed turn')
+
+  const [storedCall] = dataStub.created
+  assert.equal(storedCall.options.inheritedEventCount, 6)
+  const seed = storedCall.options.seed
+  assert.equal(seed.length, 7)
+  assert.equal(seed[6].type, 'session/end-seed')
+  assert.equal(seed.some(event => event.type === 'turn/end' && event.data.reason?.kind === 'interrupted'), false,
+    'the synthesized closer is not durable history')
+  assert.equal(seed.some(event => event.type === 'turn/start' && event.data.turn === 2), false,
+    'the open turn before the closer is not inherited either')
+  assert.equal(agentsStub.created.length, 1)
 })
 
 test('a carried Session is named after its source conversation and its new mode', async () => {
@@ -344,6 +419,51 @@ test('a Host without the title service still names the carried Session by log re
   assert.deepEqual(agentsStub.appended[1].data, { title: 'rename me（PTC）', messageSeqs: [], source: { kind: 'user' } })
 })
 
+test('a title appended to the open turn after the cut does not name the carried Session', async () => {
+  // 0..5 closed turn, 6 a standalone rename included in the cut, 7 turn/start
+  // and 8 a rename produced while that open turn was running (not inherited).
+  const source = [
+    ...conversation(),
+    ev('session/title', { title: '已完成的标题', messageSeqs: [2], source: { kind: 'user' } }),
+    ev('turn/start', { turn: 2 }),
+    ev('session/title', { title: '未继承的新标题', messageSeqs: [], source: { kind: 'user' } }),
+  ]
+  const agentsStub = agents()
+  const route = mount({ agentPresets: presets(), agents: agentsStub, sessionQuery: sessionQuery(source) })
+
+  const body = await (await route.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))).json()
+  assert.equal(body.inheritedEvents, 7, 'the cut includes the completed title but stops before the open turn')
+  assert.equal(body.title, '已完成的标题（Cordis）')
+  const [creation] = agentsStub.created
+  assert.equal(creation.data.seed.length, 8)
+  assert.equal(creation.data.seed.some(event => event.data?.title === '未继承的新标题'), false)
+})
+
+test('a mode selection appended to the open turn does not turn the carry into a reload', async () => {
+  // The inherited prefix records cordis; ptc was selected only after turn 2
+  // opened, so it never enters the seed and cannot make a ptc carry a reload.
+  const source = [
+    ...conversation(),
+    ev('agent-preset/selected', { agentPreset: 'cordis' }),
+    ev('turn/start', { turn: 2 }),
+    ev('agent-preset/selected', { agentPreset: 'ptc' }),
+  ]
+  const agentsStub = agents()
+  const route = mount({ agentPresets: presets(), agents: agentsStub, sessionQuery: sessionQuery(source) })
+
+  const response = await route.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'ptc' }))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.reloaded, false, 'the seeded mode record is cordis; the later ptc selection is not inherited')
+  assert.equal(body.title, '对话（PTC）', 'a mode change, not the reload marker')
+  const [creation] = agentsStub.created
+  assert.deepEqual(
+    creation.data.seed.filter(event => event.type === 'agent-preset/selected').map(event => event.data.agentPreset),
+    ['cordis'],
+  )
+  assert.deepEqual(agentsStub.appended.find(entry => entry.type === 'agent-preset/selected')?.data, { agentPreset: 'ptc' })
+})
+
 test('a long title keeps the mode suffix visible within the byte budget', async () => {
   const long = '长'.repeat(120)
   const titled = [...conversation(), ev('session/title', { title: long, messageSeqs: [2], source: { kind: 'user' } })]
@@ -368,10 +488,10 @@ test('a title service that refuses the Session falls back to the same log record
 
 test('a successful carry reports a mode record that did not land', async () => {
   const refusing = {
-    async create(options) {
+    async createFromData(data) {
       return {
         agent: {
-          id: options.sessionId,
+          id: data.id,
           session: { append() { throw new Error('session store is read-only') } },
         },
       }
@@ -405,7 +525,7 @@ test('carrying a conversation into its own mode re-applies the current compositi
   assert.equal(response.status, 200)
   const body = await response.json()
   assert.equal(body.reloaded, true)
-  assert.deepEqual(agentsStub.created[0].meta.agentPreset, 'cordis')
+  assert.deepEqual(agentsStub.created[0].data.meta.agentPreset, 'cordis')
   // A fresh mount of the current revision is exactly the point of the reload.
   const agentCtx = { marker: 'agent', on: () => () => {} }
   await agentsStub.created[0].setup(agentCtx)
@@ -488,7 +608,7 @@ test('the authorization a conversation already held is narrowed to the current o
   assert.equal(body.modelSelection, 1)
   const [creation] = agentsStub.created
   assert.deepEqual(
-    creation.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
+    creation.data.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
     [{ allowedModels: current }],
     'the seed carries exactly the current opt-in',
   )
@@ -512,7 +632,7 @@ test('a conversation with a policy stays usable when the opt-in is turned off', 
   assert.equal(body.modelSelection, 1)
   const [creation] = agentsStub.created
   assert.deepEqual(
-    creation.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
+    creation.data.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
     [{ allowedModels: [{ provider: 'commandcode', model: 'deepseek-v4.1-flash-fast' }] }],
     'an opted-out Host records the session default route, which authorizes nothing extra',
   )
@@ -603,10 +723,10 @@ test('an inconsistent opt-in and a refused policy write are reported, never thro
   assert.equal(inconsistent.modelSelection, null)
 
   const sealed = {
-    async create(options) {
+    async createFromData(data) {
       return {
         agent: {
-          id: options.sessionId,
+          id: data.id,
           session: {
             append(type) {
               if (type === 'subagent/model-selection-policy') throw new Error('policy store is sealed')
@@ -665,6 +785,16 @@ test('POST refuses to run without the services it needs', async () => {
   const noPresets = await noRoster.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))
   assert.equal(noPresets.status, 503)
   assert.match((await noPresets.json()).error, /no agent preset roster/)
+
+  const noData = mount({
+    agentPresets: presets(),
+    agents: agents(),
+    sessionQuery: sessionQuery(),
+    sessionData: undefined,
+  })
+  const noDataService = await noData.fetch(request('POST', { sessionId: 'session-src', agentPreset: 'cordis' }))
+  assert.equal(noDataService.status, 503)
+  assert.match((await noDataService.json()).error, /session-data service/)
 })
 
 test('a failed creation archives the half-written stored Session', async () => {
@@ -767,7 +897,7 @@ test('0.3.0: an all-off allowedRoutes() falls back to the session default route'
   assert.equal(body.modelSelection, 1)
   const [creation] = agentsStub.created
   assert.deepEqual(
-    creation.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
+    creation.data.seed.filter(event => event.type === 'subagent/model-selection-policy').map(event => event.data),
     [{ allowedModels: [{ provider: 'commandcode', model: 'deepseek-v4.1-flash-fast' }] }],
     'the opt-in being off narrows the inherited policy to the default route',
   )

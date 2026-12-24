@@ -62,6 +62,8 @@ const mount = () => {
           }
         }
       if (name === 'configEditor') return { entries: () => [] }
+      // runCompactCommand 走外层 ctx.get('commands')；立即压缩的回归需要它可用。
+      if (name === 'commands') return { execute: async () => ({ result: { kind: 'success', text: '' } }) }
       return undefined
     },
     inject(_names, callback) {
@@ -71,10 +73,13 @@ const mount = () => {
         commands: { execute: async () => ({ result: { kind: 'success', text: '' } }) },
         tools: { get: () => undefined },
         settings: { describe: () => [{ ns: 'auto-compact', value: { threshold: DEFAULT } }] },
-        // 0.3.0 的宿主只提供 admit()；旧 requestRejection 仍作为兼容路径保留。
-        connection: flag.admit === undefined
-          ? { requestRejection: () => undefined }
-          : { admit: () => (flag.admit === 'peer' ? { peer: {} } : { rejection: flag.admit }) },
+        // 0.3.0 的宿主只提供 admit()。true 时模拟真实 rc.4：从没 inject
+        // connection.authentication 的插件上下文调用 admit() 会抛 Cordis 的 inject 错。
+        connection: flag.admit === 'throw'
+          ? { admit: () => { throw new Error('cannot get property "connection.authentication" without inject') } }
+          : flag.admit === 'peer'
+            ? { admit: () => ({ peer: {} }) }
+            : { requestRejection: () => undefined },
         on: () => () => {}
       }
       scoped.effect = (factory) => factory()
@@ -201,16 +206,20 @@ const call = async (route, body, table = routes) => {
   check('8.2 报错里带系统原因', /EISDIR|EPERM|EACCES|ENOTDIR/.test(String(payload.message)), String(payload.message))
 }
 
-// ---- 9. 0.3.0 的 connection.admit：{rejection} 拒绝，{peer} 放行 ----
+// ---- 9. rc.4：请求已由 WebServer 的 webserver/authorize 准入，handler 不得再调 connection.admit ----
+// 回归：旧代码在 handler 里调 connection.admit(request)，从插件上下文读嵌套的
+// connection.authentication 时 Cordis 抛 inject 错，被 catch 成 403 forbidden。
 {
-  flag.admit = 403
-  const rejectingRoutes = mount()
-  const rejected = await call('state', { sessionId: 's-cordis' }, rejectingRoutes)
-  check('9.1 admit 拒绝时路由回同样的状态码', rejected.status === 403 && rejected.payload.ok === false, JSON.stringify(rejected))
+  flag.admit = 'throw'
+  const admittedByHostRoutes = mount()
+  const admitted = await call('state', { sessionId: 's-cordis' }, admittedByHostRoutes)
+  check('9.1 已被宿主准入的请求不再被二次 admit 误拒', admitted.status === 200 && admitted.payload.ok === true, JSON.stringify(admitted))
+  const run = await call('run', { sessionId: 's-cordis' }, admittedByHostRoutes)
+  check('9.2 立即压缩也不再被二次 admit 误拒', run.status === 200 && run.payload.ok === true, JSON.stringify(run))
   flag.admit = 'peer'
   const admittingRoutes = mount()
-  const admitted = await call('state', { sessionId: 's-cordis' }, admittingRoutes)
-  check('9.2 admit 给出 peer 时照常处理', admitted.status === 200 && admitted.payload.ok === true, JSON.stringify(admitted.payload))
+  const peer = await call('state', { sessionId: 's-cordis' }, admittingRoutes)
+  check('9.3 旧宿主给出 peer 时照常处理', peer.status === 200 && peer.payload.ok === true, JSON.stringify(peer.payload))
   flag.admit = undefined
 }
 

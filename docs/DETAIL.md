@@ -4,7 +4,7 @@
 
 ## 会话导出
 
-会话头部「…」和左侧会话行「…」各有一行「导出为目录并复制路径」。点击后，浏览器读取官方 `session.markdown` 全文，交给 Host 写成：
+会话头部「…」和左侧会话行「…」各有一行「导出为目录并复制路径」。点击后，浏览器只把会话 id 交给 Host；Host 对一次 `sessionQuery.readSession` 快照调用官方 `formatSessionMarkdown` 生成正文，并从同一份快照收集图片引用（`sessionPersistence.stat` 的路径仍写进「Session file」块），写成：
 
 ```text
 <outDir>/<sessionId>/
@@ -15,7 +15,9 @@
 
 默认 `outDir` 是 `~/.dsh/exports`，`retentionDays` 默认 3 天（≤0 关闭）。每次导出成功顺带清理一次过期目录，启动时也扫一次。清理只删带标记的目录，导出根目录里的其它文件和目录一概不碰；一个不是本插件写的同名目录会被让开，导出改用唯一子目录。
 
-图片标签只在整行就是一个标签时改写成 `![名字](media/…)`；正文里引用的标签、代码块里的标签保持原样。某张图读不出来时，那一处保留纯文本标签，不会把后一张的链接顶上去。导出完成后的 toast 会报告未能读取的图片数量。
+正文与图片引用同源：Host 只读一次 Session，浏览器随请求带来的旧 Markdown 会被忽略，因此不会出现正文来自快照 A、图片队列来自快照 B。官方 formatter 是惰性 `import('@deepseek-ai/dsh-session-log-export')`（包在 `peerDependencies` 声明，`dsh-app-boot` 的链接插件解析层把它指到安装副本）；旧 Host 或不导出的环境会回退到旧契约——客户端 `GET api/session.markdown` 后用 `{ sessionId, markdown }` 重试，此时 Host 仍从一次 `readSession` 取引用。回退只在 Host 返回 501（或旧版 Host 的 400）时发生。
+
+图片标签只在整行就是一个标签时改写成 `![名字](media/…)`；正文里引用的标签、代码块里的标签保持原样。链接 alt 文本会重新转义图片名里的 `]` 与 `\`（否则含 `]` 的名字会提前闭合链接，末尾的 `\` 会转义右括号）。参考队列按出现顺序逐项消费：某张图读不出来时，那一处保留纯文本标签，不会把后一张的链接顶上去；队列用完后仍多出的标签也保持纯文本，不会借用上一张的文件。导出完成后的 toast 会报告未能读取的图片数量。
 
 ## 上下文压缩
 
@@ -51,18 +53,27 @@
 
 源会话不被改动、不被归档、不被停下。点当前模式用于「改了配置想让它生效」：新会话按该模式当前修订版挂载，历史仍是旧组合写下的。
 
+标题与「是否为同模式重载」只读继承前缀（`events.slice(0, boundary + 1)`）：最后一个完成轮之后、开轮期间新写的 `session/title` 或 `agent-preset/selected` 不会进入 seed，因此子会话不会以未继承的内容命名，也不会把模式切换误判为 reload。目标模式挂载时注册的模型切换提示沿用 0.3.0 官方监听器语义：跟在这一步输入之后、第一条 `source.form === 'snapshot'` 的上下文消息之前（没有快照则追加到末尾），并深冻结；同路由、仅推理强度变化、abort、reject、空首步与清空的 continuation 都不加提示。
+
 子代理路由授权以**当前设置**为准：源日志里的授权事件会被改写成当前允许的路由；设置关闭时改写成会话自身默认路由（等价于没有额外授权），不会把已经关掉的更宽授权带进新会话。失败留下的半成品会话会被归档。
 
 ## 空消息守卫
 
 生成中途失败（断网、超时）后，失败轮次上的「重试」续跑时发送的是一条 content 为空的用户消息。宽松网关会丢掉这一轮，严格网关会拒绝整个请求（`message content cannot be empty`）；这条记录留在表面之后，该会话此后每次请求都会失败。
 
-守卫在 `agent/pre-step` 里做两件事：
+但这条空消息**在持久层是合法的**：官方 `conversationContinuation` 投影只把「`surfaceOp === 'append'`、`source.kind === 'retry'` 且 `content.length === 0`」的 `user/message` 认作可重试的续跑输入；失败轮次的 `turn/end` 只有 `admitted && failedAttempt` 才产出 `ending`（「重试」按钮的依据），`dsh-client-ui-chat` 也只把这一形状画成隐藏的 `turn-trigger`。所以守卫**不改写** `agent/pre-step` 的 `decision.messages`，也不用 surface `replace` 阴影任何节点：日志与模型表面原样保留官方 `retry` 记录，重试再失败仍可继续重试，恢复/分叉/回放看到的也还是同一条记录。
 
-1. 在最终消息列表里把空用户消息替换成占位文本，所以重试当轮就能成功；
-2. 把会话表面上的空用户消息用 surface `replace` 阴影掉，重启、恢复、分叉和之后每一次请求都不再带着它。
+修复只发生在 **`llm/stream` 请求边界**：
 
-原始日志一个字节都不改。两项修复都幂等。配置：`enabled`、`placeholder`、`logRepairs`。
+1. 监听 `llm/stream`。请求里没有空用户消息时原样 `next()`（同一个请求对象，不拷贝、不重发）。
+2. 请求里含空用户消息（`content: []` / 空字符串 / 只有空文本块）时，拷贝一份 options，把副本 `messages` 里的空项替换成占位文本（`source.kind = 'empty-message-guard'`，只存在于请求副本），其余消息按原对象透传；在副本上打一个不可枚举的 Symbol 标记，再 `ctx.llm.stream(copy)` 让它重新走正常 waterfall。原请求（循环构建的 request 是 deep-frozen）与原始消息对象一个字节都不动。
+3. 重入的副本带标记，守卫直接 `next()`，不会链式替换；占位消息非空，所以之后带着已替换文本的请求也自然幂等。
+
+`llm.stream(request)` 与循环正常走的 `preparedCall.stream(request)` 都会经过 `llm/stream` waterfall（`dsh-llm` 的 `streamWithRegistration`），因此两种入口都覆盖；同一个 `llm/stream` 也会经过 `/compact` 摘要等其它模型调用。做法与 `llm-rescue` 对缺失 provider 的改投相同：拷贝 options → 标记 → 重新进入 waterfall。
+
+已知取舍：重入的副本是 hand-built request，不再是 `isAgentLoopRequest` 的对象。`dsh-session-title` 的 `onMainRequest` 已经在原请求（prepend 监听器先看到它）上跑过，副本被跳过正好避免重复；若 profile 另外启用了 `dsh-timeline`，它的 prepend 监听器会为同一 signal 的副本再记一次 snapshot（只影响含空 retry 的请求，不影响重试本身；`llm-rescue` 的改投路径同样有这个特性）。
+
+原始日志一个字节都不改；`placeholder` 只出现在请求副本里。幂等。配置：`enabled`、`placeholder`、`logRepairs`；`inject` 从 `agents` 改为 `llm`。
 
 ## 子代理模型
 

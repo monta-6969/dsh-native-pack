@@ -99,6 +99,39 @@ export function prefsPath(ctx) {
 /** 阈值定义域：0–1 的比例，且必须大于 0。 */
 const validThreshold = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
 
+/** 自动压缩那一行在设置面板里的裸条目 id（写进 bundle patch 的名字）。 */
+const SETTINGS_ROW_ID = 'auto-compact'
+
+/**
+ * 在 `settings.describe()` 的结果里找自动压缩那一行。
+ *
+ * 0.3.0 的 `describe()` 用 Loader 条目的 live id 作为 `ns`；由 bundle/include 引入的行
+ * 带分组前缀（本机实测是 `include:auto-compact`），并不等于插件自己写的裸 id。
+ * 以前只认 `ns === 'auto-compact'`，于是读不到设置面板里的默认阈值，静默退回 0.35。
+ * 顺序：精确裸 id → `include:<id>` → 任意 `:<id>` 后缀；顶层行优先，不被带前缀的同名行抢走。
+ *
+ * @param {unknown} settings - settings 服务（可缺省；describe 抛错也只当读不到）
+ * @param {string} [bareId] - 插件作者写下的裸条目 id
+ * @returns {{ ns?: string, value?: Record<string, unknown> } | undefined}
+ */
+export function findSettingsRow(settings, bareId = SETTINGS_ROW_ID) {
+  let rows
+  try {
+    const listed = settings?.describe?.()
+    rows = Array.isArray(listed) ? listed : undefined
+  } catch {
+    rows = undefined
+  }
+  if (rows === undefined || typeof bareId !== 'string' || bareId === '') return undefined
+  const isRow = (row) =>
+    row !== null && typeof row === 'object' && typeof row.ns === 'string'
+  return (
+    rows.find((row) => isRow(row) && row.ns === bareId) ??
+    rows.find((row) => isRow(row) && row.ns === `include:${bareId}`) ??
+    rows.find((row) => isRow(row) && row.ns.endsWith(`:${bareId}`))
+  )
+}
+
 /**
  * @param {unknown} presetId - `agentPresets.presetForSession()` 的结果
  * @returns {string} 用作 `thresholds` 的键

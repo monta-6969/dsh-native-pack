@@ -1,6 +1,6 @@
 {
   "name": "dsh-native-pack",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "原生 DSH 插件能力优化包：会话导出为目录、上下文压缩面板与轮末自动压缩（含「插话 / 排队」发送方式，排队时 /compact 等空闲再执行）、缺失 provider 自动改投当前选中模型、把对话续接到另一个模式、空消息守卫，以及在子代理目录与子代理会话头部直接看到「每个子代理用的是哪个模型」。六个日常体验优化合成一个包。",
   "type": "module",
   "license": "MIT",
@@ -24,7 +24,7 @@
     "empty-message"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.1 || ^0.4.0-alpha.1"
   },
   "exports": {
     ".": "./src/index.js",
@@ -37,6 +37,9 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-session-log-export": "^0.3.0-rc.1 || ^0.4.0-alpha.1"
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\""

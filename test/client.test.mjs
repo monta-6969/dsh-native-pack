@@ -170,8 +170,31 @@ globalThis.cancelAnimationFrame = window.cancelAnimationFrame
 
 const fetched = []
 const hostState = { queued: false }
+// 导出替身：默认模拟「读不到官方 formatter 的 Host」，返回 501 让客户端走旧契约；
+// formatter: true 时模拟新 Host，一次 POST 就完成（F8 的两条路径都测到）。
+const exportMock = { formatter: false, attempts: [], markdownReads: 0 }
 const fetch = async (url, init) => {
   fetched.push({ url, body: init?.body })
+  if (String(url).includes('api/session.export-file')) {
+    const payload = JSON.parse(init?.body ?? '{}')
+    exportMock.attempts.push(payload)
+    const written = { path: 'C:/exports/session-a', media: 0, mediaFailures: 0 }
+    if (typeof payload.markdown === 'string' || exportMock.formatter) {
+      return { status: 200, ok: true, json: async () => written }
+    }
+    return {
+      status: 501,
+      ok: false,
+      json: async () => ({
+        error: 'the Host cannot format the transcript itself; retry with the markdown transcript',
+        code: 'markdown-formatter-unavailable',
+      }),
+    }
+  }
+  if (String(url).includes('api/session.markdown')) {
+    exportMock.markdownReads += 1
+    return { status: 200, ok: true, text: async () => '# Transcript\n' }
+  }
   if (url.includes('api/session.convert-mode')) {
     if ((init?.method ?? 'GET') === 'GET') {
       return {
@@ -432,10 +455,11 @@ check('5.3 设置页改动也能同步回来', (() => {
 
 const session = { sessionId: 's-1' }
 
-// 插话模式：立刻交给官方命令
+// 压缩是会话维护动作，插话模式下也由 Host 先判断是否空闲。
 await decorated[0].ui.run(session)
-check('6.1 插话模式走官方命令', commandExecutions.length === 1 && commandExecutions[0].line === '/compact', JSON.stringify(commandExecutions))
-check('6.2 插话模式不经过排队接口', fetched.length === 0, JSON.stringify(fetched))
+check('6.1 插话模式避免先试出一条失败命令', commandExecutions.length === 0, JSON.stringify(commandExecutions))
+check('6.2 插话模式只提交一次', fetched.length === 1 && fetched[0].url.endsWith('/api/coding-next/compact/queue'), JSON.stringify(fetched))
+fetched.length = 0
 
 // 排队模式：运行中的会话请 Host 记进队列
 await form.set('busyEnter', 'queue')
@@ -443,7 +467,7 @@ for (const listener of [...formListeners]) listener()
 await decorated[0].ui.run(session)
 check('7.1 排队模式请求 compact/queue', fetched.length === 1 && fetched[0].url.endsWith('/api/coding-next/compact/queue'), JSON.stringify(fetched))
 check('7.2 请求带 sessionId', JSON.parse(fetched[0].body).sessionId === 's-1', fetched[0].body)
-check('7.3 不再直接执行命令', commandExecutions.length === 1)
+check('7.3 不再直接执行命令', commandExecutions.length === 0)
 
 // ---------------------------------------------------------------- 悬停保持（不拼手速）
 
@@ -551,6 +575,34 @@ if (exportHeader) {
   const rows = await exportHeader.resolve({ sessionId: 'session-a' })
   check('11.2 导出行标签', rows.length === 1 && rows[0].label === '导出为目录并复制路径', JSON.stringify(rows))
   check('11.3 导出行用注册的图标键', rows[0].icon?.key === 'session-path-export.folder')
+
+  // 新 Host：先只 POST sessionId，由 Host 用同一份快照生成 markdown 与图片引用。
+  // 这里让替身先报「formatter 不可用」(501)，验证旧 Host 回退路径。
+  const beforeFallback = exportMock.attempts.length
+  const readsBeforeFallback = exportMock.markdownReads
+  await rows[0].run()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const fallbackAttempts = exportMock.attempts.slice(beforeFallback)
+  check('11.4 新客户端先只发 sessionId（不带 markdown）', fallbackAttempts.length === 2
+    && fallbackAttempts[0].sessionId === 'session-a'
+    && fallbackAttempts[0].markdown === undefined, JSON.stringify(fallbackAttempts))
+  check('11.5 Host 报 markdown-formatter-unavailable 时回退旧契约：读官方 markdown 再连带重发',
+    fallbackAttempts.length === 2
+      && fallbackAttempts[1].markdown === '# Transcript\n'
+      && exportMock.markdownReads === readsBeforeFallback + 1, JSON.stringify(fallbackAttempts))
+
+  // 新 Host：formatter 可用时一次 POST 完成，不再读浏览器 markdown。
+  exportMock.formatter = true
+  const beforeHostFormatted = exportMock.attempts.length
+  const readsBeforeHostFormatted = exportMock.markdownReads
+  await rows[0].run()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  check('11.6 Host 能自行生成时一次 POST 完成，不再读取浏览器 markdown',
+    exportMock.attempts.length === beforeHostFormatted + 1
+      && exportMock.attempts.at(-1).sessionId === 'session-a'
+      && exportMock.attempts.at(-1).markdown === undefined
+      && exportMock.markdownReads === readsBeforeHostFormatted,
+    JSON.stringify({ attempts: exportMock.attempts.slice(beforeHostFormatted), reads: exportMock.markdownReads }))
 }
 react.unmount()
 

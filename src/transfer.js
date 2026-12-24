@@ -207,9 +207,12 @@ async function attachToSourceWorkspace(ctx, sourceId, childId) {
 }
 
 /**
- * The last title recorded in a Session log.
- * @param {readonly {type: string, data: any}[]} events - the source log.
- * @returns {string | null} the recorded title, or null when the log records none.
+ * The last title recorded inside the inherited prefix.
+ *
+ * Only events the child actually inherits may name it: a title appended to the
+ * source's open turn after the cut describes content the child does not carry.
+ * @param {readonly {type: string, data: any}[]} events - the source prefix through the cut.
+ * @returns {string | null} the recorded title, or null when the prefix records none.
  */
 function recordedTitleOf(events) {
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -231,15 +234,16 @@ const RELOAD_MARK = 'reload'
 const UNTITLED_TITLE_BASE = '对话'
 
 /**
- * The mode a Session log records as its latest selection.
+ * The mode the inherited prefix records as its latest selection.
  *
  * The projection, the header badge, and a cold resume all fold the same
  * `agent-preset/selected` event this reads, so the answer here is the mode the
- * source is really recorded as — which is how a re-application of that same
- * mode is told apart from a mode change.
- * @param {readonly {type: string, data: any}[]} events - the source log.
+ * source prefix is really recorded as — which is how a re-application of that
+ * same mode is told apart from a mode change. A selection appended after the
+ * cut is not inherited and must not decide whether the child is a reload.
+ * @param {readonly {type: string, data: any}[]} events - the source prefix through the cut.
  * @param {string | undefined} headerPreset - mode named by the log header.
- * @returns {string | undefined} the recorded mode, when the log names one.
+ * @returns {string | undefined} the recorded mode, when the prefix or header names one.
  */
 function recordedPresetOf(events, headerPreset) {
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -583,11 +587,11 @@ async function listPresets(ctx) {
 /**
  * Remove the stored shell of a creation that failed before the Agent was live.
  *
- * `agents.create` persists the seed before `setup` runs; a failing setup (a
- * preset that cannot mount) leaves a stored Session with no Agent. The session
- * persistence contract has no delete, so the closest durable state is
- * "archived": the row leaves the normal list, the person can still find it with
- * an archive manager, and a retry creates a clean identity.
+ * `sessionData.create` persists the seed before the Agent is live; a failing
+ * `agents.createFromData` (a preset that cannot mount) leaves a stored Session
+ * with no Agent. The session persistence contract has no delete, so the closest
+ * durable state is "archived": the row leaves the normal list, the person can
+ * still find it with an archive manager, and a retry creates a clean identity.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  * @param {string} sessionId - the half-written Session.
  * @returns {Promise<boolean>} whether the archive was written.
@@ -631,6 +635,8 @@ async function convert(ctx, request) {
   if (sessionQuery === undefined) return json({ error: 'missing session-query service' }, 500)
   const agents = ctx.get('agents')
   if (agents === undefined) return json({ error: 'missing agent service' }, 500)
+  const sessionData = ctx.get('sessionData')
+  if (sessionData === undefined) return json({ error: 'missing session-data service' }, 503)
 
   /* Resolve the target first: a refusal here has no side effect at all. */
   let target
@@ -664,28 +670,47 @@ async function convert(ctx, request) {
   let childId
   let expectedEvents
   try {
-    const events = observation.events
+    /*
+     * A cold read appends in-memory `interrupted` closers after the stored log.
+     * They are not part of the persisted conversation and must never enter the
+     * seed, so select the cut from the stored prefix only. `persistedEventCount`
+     * is present exactly on data the Session query opened for reading; a live
+     * observation holds no synthetic closers and keeps every event.
+     */
+    const persisted = observation.persistedEventCount
+    const events = typeof persisted === 'number'
+      ? observation.events.slice(0, persisted)
+      : observation.events
     const boundary = latestCompletedPrefixBoundary(events)
     if (boundary === undefined) {
       return json({ error: 'this conversation has no completed turn to carry over' }, 409)
     }
     const seed = buildForkSeed(events, boundary)
     expectedEvents = boundary + 1
+    // Everything that decides the carried Session's identity — mode record,
+    // title, policy — is read from the inherited prefix only. An open turn may
+    // already have appended a title or a mode change that never enters the seed,
+    // and inheriting it would name or label the child after content it lacks.
+    const prefix = events.slice(0, boundary + 1)
     // A carried Session is top-level but seeded, which is exactly the shape the
     // Host's own recorder skips, so its policy is planned here before creation.
-    const policy = planPolicy(ctx, seed, events.slice(0, boundary + 1))
+    const policy = planPolicy(ctx, seed, prefix)
     if (policy.error !== undefined) return json({ error: policy.error }, 409)
     childId = `session-${randomUUID()}`
     const cwd = observation.header.cwd
-    const created = await agents.create({
-      sessionId: childId,
+    const data = await sessionData.create(childId, {
+      ...(cwd === undefined ? {} : { cwd }),
+      isSeeded: true,
+      agentPreset: target.id,
+    }, {
       seed,
       inheritedEventCount: boundary + 1,
-      meta: {
-        ...(cwd === undefined ? {} : { cwd }),
-        isSeeded: true,
-        agentPreset: target.id,
-      },
+      signal: request.signal,
+    })
+    const created = await agents.createFromData(data, {
+      // 0.3.0-rc.4 requires the construction mode; 0.4.0-alpha.1 ignores the
+      // extra field and always starts from new data.
+      mode: 'create',
       agentOptions: defaultAgentOptions(ctx),
       /* Compose the requested preset and the model-switch notice into the new
          Agent, before publication — the same setup the shipped session
@@ -694,18 +719,19 @@ async function convert(ctx, request) {
         installModelSelection(agentCtx, () => randomUUID())
         await presets.mount(agentCtx, target.id)
       },
+      signal: request.signal,
     })
     await attachToSourceWorkspace(ctx, sessionId, childId)
     // Same mode means the person is applying an edited composition to this
     // conversation: the carried Session is the only way to do that once the
     // conversation started, so it is allowed on purpose.
-    const reload = recordedPresetOf(events, observation.header.agentPreset) === target.id
+    const reload = recordedPresetOf(prefix, observation.header.agentPreset) === target.id
     const branded = await brandCarried(
       ctx,
       created?.agent,
       await presetLabel(presets, target.id),
       target.id,
-      recordedTitleOf(events),
+      recordedTitleOf(prefix),
       reload,
       policy.appendRoutes,
     )

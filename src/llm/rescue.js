@@ -153,10 +153,14 @@ export function apply(ctx, config) {
   const rewrite = (options, target) => {
     const copy = { ...options, provider: target.provider, model: target.model }
     // 会话当前选择的 reasoningEffort 也要一并生效；未指定时交回新适配器的默认值，
-    // 不能把旧 provider 的 effort 残留带过去。
-    if (Object.hasOwn(target, 'reasoningEffort')) {
-      if (target.reasoningEffort === undefined) delete copy.reasoningEffort
-      else copy.reasoningEffort = target.reasoningEffort
+    // 不能把旧 provider 的 effort 残留带过去。`chooseRoute` 的返回值本来就没有
+    // reasoningEffort 键（只有 selectedRoute 会显式带上），所以不能只在 target
+    // 有该键时才处理：落到 fallbacks/default/同名模型等兜底路由时，旧 effort 必须
+    // 一律清掉，否则目标模型不支持该档位时会被 UNSUPPORTED_REASONING_EFFORT 拒绝。
+    if (typeof target.reasoningEffort === 'string' && target.reasoningEffort !== '') {
+      copy.reasoningEffort = target.reasoningEffort
+    } else {
+      delete copy.reasoningEffort
     }
     Object.defineProperty(copy, RESCUED, { value: true, enumerable: false })
     return copy

@@ -1,10 +1,14 @@
 /**
  * Host half of the Session "export as file path" capability.
  *
- * The browser cannot write arbitrary files, so the Client half reads the
- * existing `/api/session.markdown` transcript (the shipped Markdown export)
- * and hands the text back here; this route materializes a self-contained
- * directory under `~/.dsh/exports`:
+ * The browser cannot write arbitrary files, so the Client half hands this route
+ * a Session id. The Host reads ONE `sessionQuery.readSession` snapshot, formats
+ * it with the shipped `formatSessionMarkdown`, and collects the image references
+ * from that same snapshot, so transcript and media can never disagree about
+ * which occurrence belongs to which attachment. A Host whose installed formatter
+ * cannot be loaded keeps the legacy contract: a Client that already fetched
+ * `/api/session.markdown` sends the text along and references come from a fresh
+ * read. The route materializes a self-contained directory under `~/.dsh/exports`:
  *
  *   <session>/transcript.md     the shipped Markdown transcript, with every
  *                               image label rewritten to a relative link
@@ -36,6 +40,12 @@ export const inject = ['connection']
 
 /** Absolute registration path of the write-and-reveal route. */
 const EXPORT_FILE_PATH = '/api/session.export-file'
+
+/** Machine code a Client uses to retry with its own transcript (legacy Host path). */
+const FORMATTER_UNAVAILABLE_CODE = 'markdown-formatter-unavailable'
+
+/** Shipped package that owns the official Markdown formatter. */
+const FORMATTER_PACKAGE = '@deepseek-ai/dsh-session-log-export'
 
 /** Hard ceiling for one transcript body (bytes) to keep the route bounded. */
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
@@ -124,6 +134,41 @@ function jsonResponse(value, status = 200) {
   })
 }
 
+/** Message of an arbitrary rejection, for reports that never throw. */
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Settled loader for the shipped formatter; a failure is retried on the next export. */
+let shippedFormatter
+
+/**
+ * Load the shipped Markdown formatter from the DSH installation.
+ *
+ * A linked profile plugin may import a bare `@deepseek-ai/*` name only when its
+ * own package.json declares it in `peerDependencies`; `dsh-app-boot` then routes
+ * the request to the installation's copy. Keeping this a lazy import with a
+ * fallback means a checkout/Host without that package still exports through the
+ * legacy browser-transcript contract instead of failing to load the plugin.
+ * @returns {Promise<Function>} `formatSessionMarkdown`.
+ */
+function loadShippedMarkdownFormatter() {
+  if (shippedFormatter === undefined) {
+    shippedFormatter = import(FORMATTER_PACKAGE)
+      .then((module) => {
+        if (typeof module.formatSessionMarkdown !== 'function') {
+          throw new Error(`${FORMATTER_PACKAGE} does not export formatSessionMarkdown`)
+        }
+        return module.formatSessionMarkdown
+      })
+      .catch((error) => {
+        shippedFormatter = undefined
+        throw error
+      })
+  }
+  return shippedFormatter
+}
+
 /** The label the shipped Markdown formatter prints for one image reference. */
 function labelName(name) {
   const normalized = name?.replace(/\s+/gu, ' ').replace(/\]/gu, '\\]').trim() ?? ''
@@ -184,6 +229,38 @@ function collectImageRefs(events) {
 }
 
 /**
+ * Build the transcript and its image references from ONE Session snapshot.
+ *
+ * This mirrors the shipped `sessionMarkdownResponse`: same `readSession`, same
+ * optional `sessionPersistence.stat` metadata path, same `formatSessionMarkdown`.
+ * Both outputs below read `snapshot.events`, so a later append can no longer
+ * shift the reference queue against a transcript captured earlier.
+ * @param ctx - Host context carrying session-query (and optionally session-persistence).
+ * @param sessionId - Session to export.
+ * @param signal - request abort signal for path metadata lookup.
+ * @param formatSessionMarkdown - the shipped formatter.
+ * @returns {Promise<{markdown: string, refs: object[]}>} transcript and references, same snapshot.
+ */
+async function readSnapshotTranscript(ctx, sessionId, signal, formatSessionMarkdown) {
+  const sessionQuery = ctx.get('sessionQuery')
+  if (sessionQuery === undefined || typeof sessionQuery.readSession !== 'function') {
+    throw new Error('missing session-query service')
+  }
+  const snapshot = await sessionQuery.readSession(sessionId)
+  let sourcePath
+  try {
+    const metadata = await ctx.get('sessionPersistence')?.stat?.(sessionId, { signal })
+    sourcePath = metadata?.location?.path
+  } catch {
+    /* The metadata block is optional in the transcript; never fail the export for it. */
+  }
+  return {
+    markdown: formatSessionMarkdown(snapshot.events, sourcePath),
+    refs: collectImageRefs(snapshot.events),
+  }
+}
+
+/**
  * Mark every line that the shipped formatter would render as code.
  *
  * The same fence and indented-code rules as `scanMarkdown` in
@@ -225,9 +302,18 @@ function codeLineFlags(lines) {
   return flags
 }
 
-/** Alt text of one exact label, with the formatter's `\]` escape undone. */
+/**
+ * Alt text of one exact label, re-escaped for a Markdown link label.
+ *
+ * The label text carries the formatter's `\]`; the link's alt text needs that
+ * escape back, and every backslash too, or a name ending in `\` would escape
+ * the closing bracket. Other characters stay literal, exactly like `labelName`.
+ */
 function altTextOf(label) {
-  return label.slice('[Image: '.length, label.lastIndexOf(' (')).replace(/\\\]/gu, ']')
+  return label
+    .slice('[Image: '.length, label.lastIndexOf(' ('))
+    .replace(/\\\]/gu, ']')
+    .replace(/[\\\]]/gu, '\\$&')
 }
 
 /**
@@ -266,9 +352,10 @@ function rewriteLine(line, code, labels, links) {
   let cursor = 0
   for (const occurrence of occurrences) {
     const queue = links.get(occurrence.label)
-    // One slot per occurrence; the last slot is reused if the transcript holds
-    // more copies of the label than the event stream accounted for.
-    const relative = queue.length > 1 ? queue.shift() : queue[0]
+    // One slot per occurrence. When the transcript holds more copies of a label
+    // than the event stream accounted for, the surplus occurrence stays text:
+    // borrowing the last slot would point two occurrences at one attachment.
+    const relative = queue.shift()
     out += line.slice(cursor, occurrence.at)
     out += exact && typeof relative === 'string'
       ? `![${altTextOf(occurrence.label)}](${relative})`
@@ -387,24 +474,28 @@ async function resolveExportDir(outDir, stem) {
  * Copy every referenced image into `<dir>/media` and report the label mapping.
  * Best-effort: a missing service or an unreadable attachment never fails the
  * export, it only leaves that label as text.
+ * @param refs - references already collected from the transcript's snapshot;
+ *   omitted by the legacy browser-transcript path, which reads the session here.
  * @returns number of images written and the label-to-link map.
  */
-async function materializeImages({ ctx, sessionId, dir, signal }) {
+async function materializeImages({ ctx, sessionId, dir, signal, refs: providedRefs }) {
   const links = new Map()
   const failures = []
   const sessionQuery = ctx.get('sessionQuery')
   const attachments = ctx.get('attachments')
-  if (sessionQuery === undefined || attachments === undefined) {
+  if (attachments === undefined || (providedRefs === undefined && sessionQuery === undefined)) {
     failures.push('sessionQuery/attachments service unavailable')
     return { links, written: 0, failures }
   }
-  let refs
-  try {
-    const snapshot = await sessionQuery.readSession(sessionId)
-    refs = collectImageRefs(snapshot.events)
-  } catch (error) {
-    failures.push(`readSession: ${error instanceof Error ? error.message : String(error)}`)
-    return { links, written: 0, failures }
+  let refs = providedRefs
+  if (refs === undefined) {
+    try {
+      const snapshot = await sessionQuery.readSession(sessionId)
+      refs = collectImageRefs(snapshot.events)
+    } catch (error) {
+      failures.push(`readSession: ${error instanceof Error ? error.message : String(error)}`)
+      return { links, written: 0, failures }
+    }
   }
 
   const copied = new Map()
@@ -453,21 +544,27 @@ async function materializeImages({ ctx, sessionId, dir, signal }) {
  * Register the export-to-directory route.
  * @param ctx - Host context carrying Connection, Session query and Attachments.
  * @param config - optional row configuration (`outDir`, `retentionDays`).
+ * @param options - optional integration seam: `loadMarkdownFormatter` replaces
+ *   the shipped-formatter loader (embedded Hosts without the package, tests).
  */
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, options = {}) {
   const configured = typeof config?.outDir === 'string' ? config.outDir.trim() : ''
   const outDir = configured === '' ? path.join(os.homedir(), '.dsh', 'exports') : path.resolve(configured)
   const retentionDays =
     typeof config?.retentionDays === 'number' && Number.isFinite(config.retentionDays)
       ? config.retentionDays
       : DEFAULT_RETENTION_DAYS
+  const loadFormatter = typeof options?.loadMarkdownFormatter === 'function'
+    ? options.loadMarkdownFormatter
+    : loadShippedMarkdownFormatter
 
   /* Drop whatever aged out while the app was closed. Serialized with exports. */
   void withRootLock(outDir, () => pruneOldExports(outDir, retentionDays)).catch(() => {})
 
   /**
    * Write one export directory and answer with its absolute path.
-   * @param request - browser request carrying `{ sessionId, markdown }`.
+   * @param request - browser request carrying `{ sessionId }` (preferred) or
+   *   the legacy `{ sessionId, markdown }` transcript.
    * @returns the JSON response.
    */
   async function exportFile(request) {
@@ -478,9 +575,45 @@ export function apply(ctx, config = {}) {
       return jsonResponse({ error: 'invalid JSON body' }, 400)
     }
     const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
-    const markdown = typeof body?.markdown === 'string' ? body.markdown : ''
+    const suppliedMarkdown = typeof body?.markdown === 'string' ? body.markdown : ''
     if (sessionId === '') return jsonResponse({ error: 'missing sessionId' }, 400)
-    if (markdown === '') return jsonResponse({ error: 'missing markdown transcript' }, 400)
+
+    // Resolve the authoritative transcript BEFORE touching the export root: a
+    // failure here must not leave a half-written directory behind. One snapshot
+    // supplies both the Markdown text and the image-reference queue.
+    let formatSessionMarkdown
+    try {
+      formatSessionMarkdown = await loadFormatter()
+    } catch {
+      formatSessionMarkdown = undefined
+    }
+    let snapshot
+    let snapshotFailure
+    if (typeof formatSessionMarkdown === 'function') {
+      try {
+        snapshot = await readSnapshotTranscript(ctx, sessionId, request.signal, formatSessionMarkdown)
+      } catch (error) {
+        snapshotFailure = error
+      }
+    }
+    // A supplied transcript is only a legacy fallback: when the Host could read
+    // the Session it is authoritative, even if the browser sent a stale text.
+    const markdown = snapshot?.markdown ?? suppliedMarkdown
+    if (markdown === '') {
+      if (snapshotFailure !== undefined) {
+        const notFound = typeof snapshotFailure === 'object' && snapshotFailure !== null
+          && snapshotFailure.code === 'SESSION_QUERY_SESSION_NOT_FOUND'
+        return jsonResponse({
+          error: notFound
+            ? 'session not found'
+            : `cannot read the conversation for the export: ${messageOf(snapshotFailure)}`,
+        }, notFound ? 404 : 500)
+      }
+      return jsonResponse({
+        error: 'the Host cannot format the transcript itself; retry with the markdown transcript',
+        code: FORMATTER_UNAVAILABLE_CODE,
+      }, 501)
+    }
     const bytes = Buffer.byteLength(markdown, 'utf8')
     if (bytes > MAX_TRANSCRIPT_BYTES) return jsonResponse({ error: 'transcript too large' }, 413)
 
@@ -507,7 +640,15 @@ export function apply(ctx, config = {}) {
             `${JSON.stringify({ version: 1, sessionId, startedAt: new Date(started).toISOString() })}\n`,
             'utf8',
           )
-          media = await materializeImages({ ctx, sessionId, dir, signal: request.signal })
+          // The snapshot path already holds this transcript's references; only
+          // the legacy path asks materializeImages to read the Session again.
+          media = await materializeImages({
+            ctx,
+            sessionId,
+            dir,
+            signal: request.signal,
+            refs: snapshot?.refs,
+          })
           const text = rewriteImageLabels(markdown, media.links)
           // Unique per request: two exports of one Session are serialized, but a
           // leftover temp file from a killed process must never be reused.

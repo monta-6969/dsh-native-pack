@@ -151,23 +151,39 @@ window.__ModuleLoader__.load({
             });
           }
   
-          /** Read the shipped transcript and let the Host write the export folder. */
+          /**
+           * Let the Host export the Session. It formats the transcript and
+           * collects image references from ONE Session snapshot, so the two can
+           * never disagree about which image an occurrence means. A Host that
+           * cannot load the shipped formatter answers 501 (an older Host: 400);
+           * only then fall back to the legacy browser-transcript contract.
+           */
           async function runExport(sessionId) {
+            const id = String(sessionId);
+            const post = (body) => fetch(FILE_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            const requirePath = async (response) => {
+              const result = await response.json().catch(() => ({}));
+              if (!response.ok || typeof result.path !== 'string') {
+                throw new Error(typeof result.error === 'string' ? result.error : `HTTP ${response.status}`);
+              }
+              return result;
+            };
+            const hostFormatted = await post({ sessionId: id });
+            const hostResult = await hostFormatted.json().catch(() => ({}));
+            if (hostFormatted.ok && typeof hostResult.path === 'string') return hostResult;
+            if (hostFormatted.status !== 501 && hostFormatted.status !== 400) {
+              throw new Error(typeof hostResult.error === 'string' ? hostResult.error : `HTTP ${hostFormatted.status}`);
+            }
             const markdown = await fetch(
-              `${MARKDOWN_ROUTE}?${new URLSearchParams({ sessionId: String(sessionId) })}`,
+              `${MARKDOWN_ROUTE}?${new URLSearchParams({ sessionId: id })}`,
             );
             if (!markdown.ok) throw new Error(`HTTP ${markdown.status}`);
             const body = await markdown.text();
-            const written = await fetch(FILE_ROUTE, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId: String(sessionId), markdown: body }),
-            });
-            const result = await written.json().catch(() => ({}));
-            if (!written.ok || typeof result.path !== 'string') {
-              throw new Error(typeof result.error === 'string' ? result.error : `HTTP ${written.status}`);
-            }
-            return result;
+            return requirePath(await post({ sessionId: id, markdown: body }));
           }
   
           /** Finish one export: copy the folder path and report through the toast. */
@@ -1274,9 +1290,7 @@ window.__ModuleLoader__.load({
       // 绑同一份配置的好处是永远不会两边打架：输入框 Enter、发送按钮的投递方式本来
       // 就是读它算出来的，所以这里只负责把开关摆到发送按钮下面、并让它看起来像回事。
       //
-      // 命令这边多一步：宿主 `/compact` 只接受空闲会话，运行中直接吃 busy。排队模式下
-      // 由 `ctx.commandUi.decorate` 接管「不带参数直接回车 / 菜单里选它」这两条路径，
-      // 把命令交给 Host 的排队接口（compact/queue），等这一轮结束、agent 真正空闲时再执行。
+      // 压缩需要空闲会话。由 Host 原子地判断立即执行或排队，普通消息仍按 busyEnter 投递。
       // ------------------------------------------------------------------
   
       /** DSH 谈画面板设置的命名空间与字段（改名就得跟着官方走）。 */
@@ -1564,8 +1578,7 @@ window.__ModuleLoader__.load({
       /**
        * `/compact` 的接管点（`ctx.commandUi.decorate` 的 action）。
        *
-       * 排队模式：请 Host 记进队列 —— 空闲就顺手跑掉，运行中就等这一轮结束再跑，
-       * 不再把一句 busy 甩给用户。插话模式：保持官方语义，立刻执行（busy 就照原样失败）。
+       * 空闲时直接执行，忙时只入队一次，避免先在会话里留下一条失败的命令。
        *
        * @param ctx - 注入了 `commandUi`/`remote.commands` 的上下文
        * @param session - 触发这次命令的会话上下文
@@ -1573,17 +1586,6 @@ window.__ModuleLoader__.load({
       async function onCompactCommand(ctx, session) {
         const sessionId = session?.sessionId
         if (typeof sessionId !== 'string' || sessionId === '') return
-        if (modeStore.get() !== 'queue') {
-          try {
-            const result = await ctx.remote.commands.execute(sessionId, '/compact', [])
-            if (result?.ok !== true) {
-              flashStore.show(typeof result?.error?.message === 'string' ? result.error.message : '')
-            }
-          } catch (error) {
-            flashStore.show(error instanceof Error ? error.message : String(error))
-          }
-          return
-        }
         const payload = await call('compact/queue', { sessionId })
         if (payload?.ok === true) {
           queueStore.set(sessionId, payload.queued === true)
@@ -1597,17 +1599,18 @@ window.__ModuleLoader__.load({
           return
         }
         // 路由不在（Host 半边没装上）时退回官方路径：宁可吃一句 busy，也不要静默把命令吞掉。
-        const transport = payload === undefined || typeof payload.message !== 'string' || /^HTTP \d+$/.test(payload.message)
+        const transport = payload?.status === 404 || payload?.status === 405
         if (transport) {
           try {
             const result = await ctx.remote.commands.execute(sessionId, '/compact', [])
-            if (result?.ok !== true) flashStore.show('压缩没有执行。')
+            const command = result?.value?.result ?? result?.value ?? result?.result
+            flashStore.show(command?.text ?? result?.error?.message ?? '没有收到压缩结果。')
           } catch (error) {
             flashStore.show(error instanceof Error ? error.message : String(error))
           }
           return
         }
-        flashStore.show(payload.message)
+        flashStore.show(payload?.message || '未收到压缩状态，请查看当前会话。')
       }
   
       /**

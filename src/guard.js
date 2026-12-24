@@ -21,51 +21,63 @@
  *
  * ## What this does
  *
- * Two repairs, one for durability and one for the request in flight:
+ * The empty retry record is *legal durably*: the shipped
+ * `dsh-api-session-controller` `conversationContinuation` projection admits a
+ * turn only for an append-origin `user/message` with `source.kind === 'retry'`
+ * and `content.length === 0`, and the chat UI draws exactly that record as the
+ * hidden retry trigger. Rewriting the message the loop persists therefore
+ * makes a second failure unretryable. So the log and the surface keep the retry
+ * record byte-for-byte, and only the provider request is repaired:
  *
- * 1. **This step's request.** The empty retry payload is still an inbox message
- *    when `agent/pre-step` builds the request; it reaches the surface only
- *    after the step ends. The surface-only repair therefore fixed the *next*
- *    turn while the retry itself still went out empty and failed again. After
- *    `next()` resolves, every empty user message in the final message list is
- *    replaced with the placeholder, so the retry succeeds on its first attempt.
- * 2. **The surface, for every later request.** Before the step builds its
- *    request, the guard looks for empty user payloads on the current surface
- *    and replaces each one with a short placeholder, using the surface
- *    `replace` operation compaction already uses. The original event stays
- *    untouched in the log; the replacement shadows exactly that node, so
- *    replay, resume, fork, and every later request all see an acceptable
- *    message.
+ * - The guard listens on the `llm/stream` waterfall. It never mutates the
+ *   incoming options (a loop-built request is deep-frozen); when the request
+ *   carries an empty user payload it builds a copy whose `messages` substitute a
+ *   placeholder for each empty entry, marks that copy, and sends the copy
+ *   through the ordinary waterfall again (`ctx.llm.stream(copy)`). The original
+ *   request, the session log and the surface are untouched.
+ * - Both entry points the loop uses — `llm.stream(request)` and
+ *   `preparedCall.stream(request)` (the normal path when an adapter exists) —
+ *   pass through this waterfall (`dsh-llm/src/index.ts:1165-1179`,
+ *   `dsh-agent-loop/src/agent.ts:472`), so one listener covers them all. The
+ *   same request-boundary re-dispatch pattern is used by `llm-rescue` for a
+ *   missing provider.
  *
- * Both repairs are durable/idempotent in their own domain: replacement nodes are
- * skipped on later steps, and a placeholder message is not empty, so a session
- * is repaired once and never chained.
+ * Repairing only the request is idempotent: the placeholder is not empty, so a
+ * re-entered request (or a later request that already carries the placeholder)
+ * passes straight through. A request without empty payloads is forwarded as the
+ * exact original object (`next()`), without copying or re-dispatch.
  *
  * @module dsh-native-pack/guard
  */
 
-import { findEmptyPayloads, repairEmptyPayloads } from './guard/repair.js'
-import { guardMessageId, isEmptyUserPayload } from './guard/detect.js'
+import { guardMessageId, isEmptyUserPayload, isRecord } from './guard/detect.js'
 
-/** Placeholder the repaired node carries when the operator configures none. */
+/** Placeholder the repaired request carries when the operator configures none. */
 const DEFAULT_PLACEHOLDER = '(the retried prompt was empty; continue the previous task)'
 
 /** @type {string} */
 const name = 'empty-message-guard'
 
 /**
- * Service names this plugin needs before it may activate.
- * `agents` is absent in compositions without a model loop; the guard then simply
- * never runs, which is the correct behavior.
+ * Marker on a request copy this guard already repaired, so the re-entered
+ * waterfall settles instead of copying again. Non-enumerable: it is internal
+ * bookkeeping, not a request field any adapter or log should see.
  */
-export const inject = ['agents']
+const WIRE_REPAIRED = Symbol('dsh-native-pack.empty-message-guard.wire-repaired')
+
+/**
+ * Service names this plugin needs before it may activate.
+ * `llm` owns the `llm/stream` waterfall; the guard no longer touches session
+ * state, so it does not need `agents`.
+ */
+export const inject = ['llm']
 
 /**
  * Plugin row configuration.
  *
  * @typedef {object} Config
  * @property {boolean} [enabled] - turn the guard off without uninstalling it.
- * @property {string} [placeholder] - text a repaired node carries.
+ * @property {string} [placeholder] - text a repaired request payload carries.
  * @property {boolean} [logRepairs] - report each repair on the plugin logger.
  */
 
@@ -95,9 +107,11 @@ function resolveConfig(config) {
 }
 
 /**
- * Build the message that stands in for one empty payload in this request.
+ * Build the message that stands in for one empty payload in the repaired
+ * request copy. It exists only on the wire: the durable retry record keeps its
+ * own id, source and empty content.
  * @param {object} original - the empty user message.
- * @param {number} index - position in the final message list (identity salt).
+ * @param {number} index - position in the message list (identity salt).
  * @param {string} placeholder - text the replacement carries.
  * @returns {object} a complete user message.
  */
@@ -115,12 +129,13 @@ function replacementMessage(original, index, placeholder) {
 }
 
 /**
- * Replace every empty user payload in one step's final message list.
+ * Replace every empty user payload in a message list, returning a new list.
  *
- * This is the repair that makes the failed turn's own retry succeed; the
- * surface repair alone cannot, because the retry's empty message is appended to
- * the log only after this step's request has already been built.
- * @param {readonly object[]} messages - the step's final model-visible messages.
+ * This function is pure and never writes to the session: its output is only
+ * ever used as the `messages` of the request copy sent to the model. Non-empty
+ * messages are returned by identity, and a list without empty payloads is
+ * returned unchanged.
+ * @param {readonly object[]} messages - a request's model-visible messages.
  * @param {string} placeholder - text each replacement carries.
  * @returns {{messages: object[], repaired: number}} a new list and how many entries changed.
  */
@@ -139,7 +154,9 @@ export function repairMessages(messages, placeholder) {
  * Install the guard.
  *
  * Registered on the plugin's own (unscoped) context, so it receives the
- * `agent/pre-step` event of every Agent composed under this profile.
+ * `llm/stream` waterfall of every model call (main loop, `/compact` summary,
+ * retries). Registered without `prepend`: request-routing listeners such as
+ * `llm-rescue` still see the request first, as before.
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {Config} config - row config.
@@ -147,59 +164,27 @@ export function repairMessages(messages, placeholder) {
 export function apply(ctx, config) {
   const settings = resolveConfig(config ?? {})
 
-  ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next()
-    if (!settings.enabled || decision?.kind === 'reject' || payload.signal?.aborted) return decision
-    let surfaceRepaired = 0
-    try {
-      surfaceRepaired = repair(payload.agent, settings, ctx)
-    } catch (error) {
-      // A repair is a convenience: never fail the step because of it.
-      ctx.logger?.warn?.('empty-message-guard: surface repair failed: %o', error)
+  ctx.on('llm/stream', (options, next) => {
+    if (!settings.enabled || !isRecord(options) || options[WIRE_REPAIRED] === true) return next()
+    const wire = repairMessages(options.messages, settings.placeholder)
+    if (wire.repaired === 0) return next()
+    if (typeof ctx.llm?.stream !== 'function') {
+      // Cannot hand the repaired copy to the runtime; forward the original so
+      // the framework reports its own request error rather than swallowing it.
+      ctx.logger?.warn?.('empty-message-guard: llm service is unavailable; the request was left unrepaired')
+      return next()
     }
-    let repaired = 0
-    let messages = decision.messages
-    try {
-      const wire = repairMessages(messages, settings.placeholder)
-      messages = wire.messages
-      repaired = wire.repaired
-    } catch (error) {
-      ctx.logger?.warn?.('empty-message-guard: wire repair failed: %o', error)
-    }
-    if (settings.logRepairs && (surfaceRepaired > 0 || repaired > 0)) {
+    const copy = { ...options, messages: wire.messages }
+    Object.defineProperty(copy, WIRE_REPAIRED, { value: true, enumerable: false })
+    if (settings.logRepairs) {
       ctx.logger?.info?.(
-        'empty-message-guard: session %s — %d empty user payload(s) replaced on the wire, %d on the surface',
-        payload.agent?.session?.id ?? 'unknown',
-        repaired,
-        surfaceRepaired,
+        'empty-message-guard: session %s — %d empty user payload(s) replaced at the request boundary',
+        options.sessionId ?? 'unknown',
+        wire.repaired,
       )
     }
-    return repaired === 0 ? decision : { ...decision, messages }
+    return ctx.llm.stream(copy)
   })
 }
 
-/**
- * Repair every empty payload currently on the agent's surface.
- * @param {object} agent - the agent whose session is inspected.
- * @param {{placeholder: string, logRepairs: boolean}} settings - resolved config.
- * @param {import('@deepseek-ai/cordis').Context} ctx - context used for logging.
- * @returns {number} how many nodes were repaired.
- */
-export function repair(agent, settings, ctx) {
-  const session = agent?.session
-  if (session === undefined) return 0
-  const targets = findEmptyPayloads(session)
-  if (targets.length === 0) return 0
-  const committed = repairEmptyPayloads(session, targets, settings.placeholder)
-  if (settings.logRepairs) {
-    ctx.logger?.info?.(
-      'empty-message-guard: replaced %d empty user payload(s) on the surface of session %s',
-      committed.length,
-      session.id,
-    )
-  }
-  return committed.length
-}
-
-export { findEmptyPayloads, repairEmptyPayloads } from './guard/repair.js'
 export { isEmptyUserPayload } from './guard/detect.js'
